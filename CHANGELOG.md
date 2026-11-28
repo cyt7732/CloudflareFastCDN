@@ -12,6 +12,42 @@
 
 ---
 
+## [v2.5.0] - 2026-11-28
+
+修复生产健康监测竞态与冷启动基准漂移，升级粗筛排序、网段分数衰减、种子库晚间保底与 Web 可观测性。
+
+### 新增
+
+- Web 管理页新增「健康监测与切换事件」「网段分数表（Top 15）」「DNS 传播延迟」面板
+- 新增 `VERBOSE_TCP_LOG` 配置项（默认 `false`，仅输出 TCP 汇总，避免单 IP 刷屏冲空 Web 日志缓冲）
+- 新增 `AtomicFile` 原子写盘（临时文件写入 + `File.Move` 覆盖），保护 `switch_state.json`、`seed_pool.json`、`subnet_scores.json`、`web_history.json`、`dns_propagation.json`
+- 新增离线单元测试项目 `CloudflareFastCDN.Tests`
+
+### 变更
+
+- **并发粗筛纳入冷启动排序**：改为 2 次探测（1 冷 + 1 热），优先将冷启动 `<= 门槛 × 1.4` 的候选按稳态分与冷启动超阈惩罚排序，避免冷启动 1300~2000ms 节点挤占精测名额
+- **精测冷启动复用首测**：复用主探测第 1 次全新连接耗时，仅补测 2 次凑满 3 样本，减少单轮耗时与目标站请求量
+- **网段分数表防僵尸段**：新增 `HttpScore` EMA 滑动评分与 `Failures` 统计，HTTP/冷启动失败直接回拉惩罚网段分，并引入 7 天半衰期向默认分 500 衰减
+- **种子库晚间保底与轮换**：冷启动超门槛改为连续 3 次且库存 `> 3` 才剔除（硬故障仍为 2 次）；精测抽取保留前 `N-1` 最优 + `1` 个最久未测轮换
+- **0 合格轮次保底**：所有候选均未过门槛时保留当前在用 IP 与正常等待周期（连续跑模式仍强制歇 60 秒）
+- 接通 `BANDWIDTH_PRIORITY=true`（对精测前 5 名下载 `/speedtest` 测速，遇 404 自动回退延迟优先）与 `DOMAINS2` / `DOMAINS3` 多排名域名更新
+- 移除已弃用的 `IcmpPing.cs` 与 `SubnetCache.cs`
+
+### 修复
+
+- **健康监测 / 快切 / 主循环状态同步**：`WaitForNextSelection` 补充检查前同步 `SwitchState`；黄牌循环每轮重读当前 IP，主流程切换后立即解除旧黄牌；`QuickSwitch` 锁外探测、跳过未快于当前慢样本的切换，加锁二次校验后同步更新 `DashboardState`；主流程将判定与写 DNS 合入同一 `SwitchLock` 临界区
+- **冷启动基准防漂移**：补充 HTTP 检查不再允许单次慢波动抬高 `CurrentColdMs`；健康监测偏慢阈值钳位在 `[ColdMedianThresholdMs, ColdMedianThresholdMs × 1.5]`；快切不再用单次冷启动耗时覆盖 `CurrentDelayMs`
+- **HTTP 超时 `SkipNode` 与 4/5 误分类**：超时不再触发 `skipNode` 中断探测，改为基于 `minRequiredSuccess` 早停；精测用显式标志区分 HTTP 失败与冷启动失败
+- **`TcpPing` 静态状态与 RST 误判**：`PingCount` 与 `TcpPort` 改为实例字段，连接改用 `ConnectAsync(..., cts.Token)` + `Stopwatch` 消除 `Task.WhenAny` 误判与异常泄漏
+- 补齐阿里云 / 腾讯云按线路 `GetARecordIps` 实现，并为三家 DNS `HttpClient` 统一设置 15 秒超时
+- 修复 Web 页面种子库容量文案（100→10）、已分配表 `colspan`、倒计时说明及优选历史过时列
+
+### 迁移说明
+
+向后兼容既有 `/data/*.json`（`switch_state.json`、`seed_pool.json`、`subnet_scores.json`、`web_history.json`、`settings.json`、`dns_propagation.json`），可直接平滑升级，无需清空数据卷。
+
+---
+
 ## [v2.4.0] - 2026-11-07
 
 DNS 传播延迟监控：量化「DNS 记录被修改 → 传递到本机」的耗时。

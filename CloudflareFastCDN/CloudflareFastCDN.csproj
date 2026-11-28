@@ -27,4 +27,10 @@
     <EmbeddedResource Include="Web\index.html" LogicalName="CloudflareFastCDN.Web.index.html" />
   </ItemGroup>
 
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>CloudflareFastCDN.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
 </Project>

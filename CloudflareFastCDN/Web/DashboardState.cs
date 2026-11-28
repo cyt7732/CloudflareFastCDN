@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CloudflareFastCDN.Utils;
 
 namespace CloudflareFastCDN.Web
 {
@@ -20,6 +21,8 @@ namespace CloudflareFastCDN.Web
     {
         private const int MaxLatencySamples = 5000;
         private const int MaxRuns = 200;
+        private const int MaxHealthEvents = 50;
+        private const int StatusHealthEventLimit = 30;
 
         private static readonly string HistoryFile =
             File.Exists("/.dockerenv")
@@ -33,6 +36,8 @@ namespace CloudflareFastCDN.Web
         private static List<AssignedIpInfo> _assignedIps = new();
         private static List<DomainGroupInfo> _domainGroups = new();
         private static List<SeedPoolEntry> _seedPool = new();
+        private static List<HealthEvent> _healthEvents = new();
+        private static SubnetSummaryInfo? _subnetSummary;
         private static DashboardPhase _phase = DashboardPhase.Starting;
         private static string? _phaseDetail;
         private static DateTimeOffset _phaseStartedAt = DateTimeOffset.Now;
@@ -81,6 +86,80 @@ namespace CloudflareFastCDN.Web
                         LastSeen = item.LastSeen
                     })
                     .ToList();
+            }
+        }
+
+        public static void SetSubnetSummary(SubnetSummarySnapshot snapshot)
+        {
+            lock (SyncRoot)
+            {
+                _subnetSummary = new SubnetSummaryInfo
+                {
+                    TotalSubnets = snapshot.TotalSubnets,
+                    RecordedSubnets = snapshot.RecordedSubnets,
+                    HttpHitSubnets = snapshot.HttpHitSubnets,
+                    TopSubnets = snapshot.TopSubnets.Select(item => new SubnetEntryInfo
+                    {
+                        Subnet = item.Subnet,
+                        Score = item.Score,
+                        BestScore = item.BestScore,
+                        Hits = item.Hits,
+                        Failures = item.Failures,
+                        TcpScore = item.TcpScore,
+                        WeightPct = item.WeightPct,
+                        LastSeen = item.LastSeen
+                    }).ToList()
+                };
+            }
+        }
+
+        public static void RecordHealthEvent(string type, string? ip, string? targetIp, double? latencyMs, double? thresholdMs, string message)
+        {
+            lock (SyncRoot)
+            {
+                _healthEvents.Add(new HealthEvent
+                {
+                    Time = TimestampedConsole.Now,
+                    Type = type,
+                    Ip = ip ?? string.Empty,
+                    TargetIp = targetIp,
+                    LatencyMs = Round(latencyMs),
+                    ThresholdMs = Round(thresholdMs),
+                    Message = message
+                });
+                if (_healthEvents.Count > MaxHealthEvents)
+                {
+                    _healthEvents.RemoveRange(0, _healthEvents.Count - MaxHealthEvents);
+                }
+            }
+        }
+
+        public static void UpdateRank1AssignedIp(string ip, double warmMs, double coldMs)
+        {
+            lock (SyncRoot)
+            {
+                var now = DateTimeOffset.Now;
+                var info = new AssignedIpInfo
+                {
+                    Rank = 1,
+                    Ip = ip,
+                    BaselineMs = Round(warmMs),
+                    ColdMs = coldMs > 0 ? Round(coldMs) : null,
+                    LastDelayMs = Round(warmMs > 0 ? warmMs : coldMs),
+                    LastCheckedAt = now,
+                    LastCheckOk = true
+                };
+
+                var idx = _assignedIps.FindIndex(item => item.Rank == 1);
+                if (idx >= 0)
+                {
+                    _assignedIps[idx] = info;
+                }
+                else
+                {
+                    _assignedIps.Add(info);
+                    _assignedIps.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+                }
             }
         }
 
@@ -211,7 +290,7 @@ namespace CloudflareFastCDN.Web
             UpdateRun(_ => { }, detail);
         }
 
-        public static void CompleteRun(IEnumerable<(int Rank, string Ip, double DelayMs, double ColdMs)> assignedIps)
+        public static void CompleteRun(IEnumerable<(int Rank, string Ip, double DelayMs, double ColdMs)> assignedIps, bool hadPassedCandidates = true)
         {
             lock (SyncRoot)
             {
@@ -226,29 +305,48 @@ namespace CloudflareFastCDN.Web
                 run.Assigned = assignedIps
                     .Select(item => new RunAssignment { Rank = item.Rank, Ip = item.Ip, DelayMs = Round(item.DelayMs), ColdMs = Round(item.ColdMs) })
                     .ToList();
-                run.Note = run.Assigned.Count > 0 ? $"已分配{run.Assigned.Count}个IP"
-                    : run.HttpCandidates == 0 ? "没有IP进入HTTP验证阶段"
-                    : run.HttpPassed == 0 ? "没有IP通过HTTP验证"
-                    : "DNS更新失败";
+
+                if (hadPassedCandidates)
+                {
+                    run.Note = run.Assigned.Count > 0 ? $"已分配{run.Assigned.Count}个IP"
+                        : run.HttpCandidates == 0 ? "没有IP进入HTTP验证阶段"
+                        : run.HttpPassed == 0 ? "没有IP通过HTTP验证"
+                        : "DNS更新失败";
+                }
+                else
+                {
+                    run.Note = run.Assigned.Count > 0
+                        ? "无候选通过门槛，保持当前IP"
+                        : run.HttpCandidates == 0 ? "没有IP进入HTTP验证阶段" : "没有IP通过HTTP验证";
+                }
+
                 _runs.Add(run);
                 if (_runs.Count > MaxRuns)
                 {
                     _runs.RemoveRange(0, _runs.Count - MaxRuns);
                 }
 
-                foreach (var assigned in run.Assigned)
+                if (hadPassedCandidates)
                 {
-                    AddLatencySample(new LatencySample
+                    foreach (var assigned in run.Assigned)
                     {
-                        Time = run.FinishedAt.Value,
-                        Rank = assigned.Rank,
-                        Ip = assigned.Ip,
-                        DelayMs = assigned.DelayMs,
-                        Source = "优选"
-                    });
+                        AddLatencySample(new LatencySample
+                        {
+                            Time = run.FinishedAt.Value,
+                            Rank = assigned.Rank,
+                            Ip = assigned.Ip,
+                            DelayMs = assigned.DelayMs,
+                            Source = "优选"
+                        });
+                    }
+
+                    SetAssignedIps(run.Assigned.Select(item => (item.Rank, item.Ip, item.DelayMs, item.ColdMs)));
+                }
+                else if (_assignedIps.Count == 0 && run.Assigned.Count > 0)
+                {
+                    SetAssignedIps(run.Assigned.Select(item => (item.Rank, item.Ip, item.DelayMs, item.ColdMs)));
                 }
 
-                SetAssignedIps(run.Assigned.Select(item => (item.Rank, item.Ip, item.DelayMs, item.ColdMs)));
                 SaveHistory();
             }
         }
@@ -276,6 +374,8 @@ namespace CloudflareFastCDN.Web
                     AssignedIps = _assignedIps,
                     DomainGroups = _domainGroups,
                     SeedPool = _seedPool,
+                    HealthEvents = _healthEvents.AsEnumerable().Reverse().Take(StatusHealthEventLimit).ToList(),
+                    SubnetSummary = _subnetSummary,
                     CurrentRun = _currentRun,
                     CompletedRuns = _runs.Count,
                     LastRunFinishedAt = _runs.Count > 0 ? _runs[^1].FinishedAt : null,
@@ -335,18 +435,12 @@ namespace CloudflareFastCDN.Web
             _historyVersion++;
             try
             {
-                var dir = Path.GetDirectoryName(HistoryFile);
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
                 var history = new HistoryData
                 {
                     Latency = _latency,
                     Runs = _runs
                 };
-                File.WriteAllBytes(HistoryFile, JsonSerializer.SerializeToUtf8Bytes(history, WebJsonContext.Default.HistoryData));
+                AtomicFile.WriteAllBytes(HistoryFile, JsonSerializer.SerializeToUtf8Bytes(history, WebJsonContext.Default.HistoryData));
             }
             catch (Exception ex)
             {
@@ -392,6 +486,8 @@ namespace CloudflareFastCDN.Web
         public List<AssignedIpInfo> AssignedIps { get; set; } = new();
         public List<DomainGroupInfo> DomainGroups { get; set; } = new();
         public List<SeedPoolEntry> SeedPool { get; set; } = new();
+        public List<HealthEvent> HealthEvents { get; set; } = new();
+        public SubnetSummaryInfo? SubnetSummary { get; set; }
         public SelectionRun? CurrentRun { get; set; }
         public int CompletedRuns { get; set; }
         public DateTimeOffset? LastRunFinishedAt { get; set; }
@@ -502,6 +598,37 @@ namespace CloudflareFastCDN.Web
         public string Ip { get; set; } = string.Empty;
         public double Score { get; set; }
         public double DelayMs { get; set; }
+        public string LastSeen { get; set; } = string.Empty;
+    }
+
+    internal sealed class HealthEvent
+    {
+        public DateTimeOffset Time { get; set; }
+        public string Type { get; set; } = string.Empty;
+        public string Ip { get; set; } = string.Empty;
+        public string? TargetIp { get; set; }
+        public double? LatencyMs { get; set; }
+        public double? ThresholdMs { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
+
+    internal sealed class SubnetSummaryInfo
+    {
+        public int TotalSubnets { get; set; }
+        public int RecordedSubnets { get; set; }
+        public int HttpHitSubnets { get; set; }
+        public List<SubnetEntryInfo> TopSubnets { get; set; } = new();
+    }
+
+    internal sealed class SubnetEntryInfo
+    {
+        public string Subnet { get; set; } = string.Empty;
+        public double Score { get; set; }
+        public double BestScore { get; set; }
+        public int Hits { get; set; }
+        public int Failures { get; set; }
+        public double TcpScore { get; set; }
+        public double WeightPct { get; set; }
         public string LastSeen { get; set; } = string.Empty;
     }
 }

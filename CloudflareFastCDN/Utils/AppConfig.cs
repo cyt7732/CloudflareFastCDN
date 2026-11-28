@@ -24,6 +24,7 @@ namespace CloudflareFastCDN.Utils
         public static int MaxIps { get; set; } = 400;
         public static double ColdMedianThresholdMs { get; set; } = 700;
         public static int PingIntervalMs { get; set; } = 150;
+        public static bool VerboseTcpLog { get; set; } = false;
         public static string HttpProbeUrl { get; set; } = "https://www.visa.cn/";
         public static IReadOnlyDictionary<string, string> HttpProbeHeaders { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public static int HttpProbeTimeoutMs { get; set; } = 4000;

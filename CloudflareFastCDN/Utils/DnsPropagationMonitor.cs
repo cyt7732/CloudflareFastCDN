@@ -219,13 +219,7 @@ namespace CloudflareFastCDN.Utils
         {
             try
             {
-                var dir = Path.GetDirectoryName(DataFile);
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                File.WriteAllText(DataFile, JsonSerializer.Serialize(_data, DnsPropagationJsonContext.Default.DnsPropagationData));
+                AtomicFile.WriteAllBytes(DataFile, JsonSerializer.SerializeToUtf8Bytes(_data, DnsPropagationJsonContext.Default.DnsPropagationData));
             }
             catch (Exception ex)
             {

@@ -30,7 +30,9 @@ namespace CloudflareFastCDN.Utils
         /// <summary>连续失败 3 次触发灾备。</summary>
         private const int FailoverThreshold = 3;
 
-        private static readonly string StateFile =
+        private static readonly object FileLock = new();
+
+        internal static string StateFilePath { get; set; } =
             File.Exists("/.dockerenv") ? "/data/switch_state.json" : "switch_state.json";
 
         public string CurrentIp { get; set; } = string.Empty;
@@ -50,46 +52,64 @@ namespace CloudflareFastCDN.Utils
 
         public static SwitchState Load()
         {
-            if (!File.Exists(StateFile))
-                return new SwitchState();
+            lock (FileLock)
+            {
+                if (!File.Exists(StateFilePath))
+                    return new SwitchState();
 
-            try
-            {
-                var json = File.ReadAllText(StateFile);
-                return JsonSerializer.Deserialize<SwitchState>(json) ?? new SwitchState();
-            }
-            catch
-            {
-                return new SwitchState();
+                try
+                {
+                    var json = File.ReadAllText(StateFilePath);
+                    return JsonSerializer.Deserialize<SwitchState>(json) ?? new SwitchState();
+                }
+                catch
+                {
+                    return new SwitchState();
+                }
             }
         }
 
         public void Save()
         {
-            try
+            lock (FileLock)
             {
-                var dir = Path.GetDirectoryName(StateFile);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
-                File.WriteAllText(StateFile, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"保存切换状态失败: {ex.Message}");
+                try
+                {
+                    AtomicFile.WriteAllText(StateFilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"保存切换状态失败: {ex.Message}");
+                }
             }
         }
 
         /// <summary>
         /// 任意检查点（补充心跳、手动复检、首次预检）测出当前 IP 的新数据时调用。
         /// 必须传 ProbeScore 口径的评分，不能传原始延时。
+        /// allowRaiseColdBaseline 为 false 时，单次偏慢波动不会抬高冷启动基准，避免健康监测阈值漂移。
         /// </summary>
-        public void UpdateBaseline(double score, double delayMs, double coldMs)
+        public void UpdateBaseline(double score, double delayMs, double coldMs, bool allowRaiseColdBaseline = false)
         {
-            CurrentScore = score;
-            CurrentDelayMs = delayMs;
-            if (coldMs > 0)
+            if (score > 0)
+                CurrentScore = score;
+            if (delayMs > 0)
+                CurrentDelayMs = delayMs;
+            if (coldMs > 0 && (CurrentColdMs <= 0 || allowRaiseColdBaseline || coldMs < CurrentColdMs))
                 CurrentColdMs = coldMs;
             Save();
+        }
+
+        /// <summary>
+        /// 计算健康监测的「偏慢」阈值：
+        /// 下限为 ColdMedianThresholdMs，上限为 ColdMedianThresholdMs × 1.5，防止基准漂移失真。
+        /// </summary>
+        public static double ComputeHealthSlowThreshold(double currentColdMs, double coldMedianThresholdMs, double slowRatio = 1.8)
+        {
+            var floor = coldMedianThresholdMs > 0 ? coldMedianThresholdMs : 700;
+            var ceiling = floor * 1.5;
+            var baseline = currentColdMs > 0 ? Math.Min(currentColdMs, floor) : Math.Min(400, floor);
+            return Math.Clamp(baseline * slowRatio, floor, ceiling);
         }
 
         /// <summary>
@@ -138,7 +158,7 @@ namespace CloudflareFastCDN.Utils
             CurrentScore = score;
             CurrentDelayMs = delayMs;
             CurrentColdMs = coldMs;
-            LastSwitchAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            LastSwitchAt = TimestampedConsole.Now.ToString("yyyy-MM-dd HH:mm:ss");
             ConsecutiveFailures = 0;
             Save();
         }

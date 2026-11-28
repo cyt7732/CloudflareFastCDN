@@ -29,7 +29,7 @@ namespace CloudflareFastCDN.Utils
         /// 遇到 403/429 时是否暂停 5 分钟再继续。串行精测必须暂停（防止被拉黑）；
         /// 并发粗筛不能暂停 —— 一个候选卡 5 分钟会把整轮拖死，粗筛只做淘汰，直接判失败即可。
         /// </param>
-        internal async Task<ProbeStats> PingWithOutcome(IPAddress ip, int pingCount = 3, TimeSpan? minInterval = null, TimeSpan? maxInterval = null, bool pauseOnBackoff = true)
+        internal async Task<ProbeStats> PingWithOutcome(IPAddress ip, int pingCount = 3, TimeSpan? minInterval = null, TimeSpan? maxInterval = null, bool pauseOnBackoff = true, int minRequiredSuccess = 0)
         {
             var probeTimeout = TimeSpan.FromMilliseconds(AppConfig.HttpProbeTimeoutMs);
             using var client = CreateClient(ip, probeTimeout);
@@ -73,6 +73,12 @@ namespace CloudflareFastCDN.Utils
                         Error = lastError,
                         SkipNode = true
                     };
+                }
+
+                var remaining = pingCount - 1 - i;
+                if (minRequiredSuccess > 0 && success + remaining < minRequiredSuccess)
+                {
+                    break;
                 }
 
                 if (pingResult.shouldBackoff && pauseOnBackoff)
@@ -122,7 +128,7 @@ namespace CloudflareFastCDN.Utils
         /// 看不出「这个 IP 隔几次就给你来一个 1.5 秒」——而低频访问每次都是新连接，
         /// 这种抖动才是最伤体验的。这里连测 N 次，用中位数和离散系数衡量真实稳定性。
         /// </summary>
-        internal async Task<IReadOnlyList<double>> ColdProbeAsync(IPAddress ip, int count, TimeSpan interval)
+        internal async Task<IReadOnlyList<double>> ColdProbeAsync(IPAddress ip, int count, TimeSpan interval, int minRequiredSuccess = 0)
         {
             var results = new List<double>(count);
             var probeTimeout = TimeSpan.FromMilliseconds(AppConfig.HttpProbeTimeoutMs);
@@ -138,7 +144,13 @@ namespace CloudflareFastCDN.Utils
                 }
                 else if (pingResult.skipNode)
                 {
-                    // 超时/403 直接放弃余下探测
+                    // 403 等确定性拒绝直接放弃余下探测
+                    break;
+                }
+
+                var remaining = count - 1 - i;
+                if (minRequiredSuccess > 0 && results.Count + remaining < minRequiredSuccess)
+                {
                     break;
                 }
 
@@ -251,7 +263,7 @@ namespace CloudflareFastCDN.Utils
             catch (OperationCanceledException ex) when (timeoutCts.IsCancellationRequested)
             {
                 Debug.WriteLine($"HTTP probe timed out after {timeout.TotalMilliseconds:0}ms: {ex.Message}");
-                return (false, TimeSpan.Zero, 0, $"Timeout after {timeout.TotalMilliseconds:0}ms ({method.Method})", false, true);
+                return (false, TimeSpan.Zero, 0, $"Timeout after {timeout.TotalMilliseconds:0}ms ({method.Method})", false, false);
             }
             catch (Exception ex)
             {

@@ -283,11 +283,42 @@ details summary { cursor: pointer; color: var(--text-secondary); }
   </section>
 
   <section class="card">
-    <h2>种子 IP 库 <span class="sub">历史评分最优的 IP，每轮优选优先复用（容量 100，按评分淘汰）</span></h2>
+    <h2>种子 IP 库 <span class="sub">历史评分最优的 IP，每轮优选优先复用（容量 10，按评分淘汰）</span></h2>
     <div class="table-wrap scroll">
       <table>
-        <thead><tr><th>#</th><th>IP</th><th class="num">评分</th><th class="num">平均延迟</th><th>最后命中</th></tr></thead>
+        <thead><tr><th>#</th><th>IP</th><th class="num">评分</th><th class="num">稳态延迟</th><th>最后命中</th></tr></thead>
         <tbody id="seedBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>健康监测与切换事件 <span class="sub">最近 30 条黄牌、恢复与快切/灾备记录</span></h2>
+      <div class="table-wrap scroll">
+        <table>
+          <thead><tr><th>时间</th><th>类型</th><th>IP</th><th class="num">实测 / 阈值</th><th>说明</th></tr></thead>
+          <tbody id="healthBody"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card">
+      <h2>网段分数表 <span class="sub" id="subnetMeta">尚未加载</span></h2>
+      <div class="table-wrap scroll">
+        <table>
+          <thead><tr><th>网段</th><th class="num">有效分</th><th class="num">最优分</th><th class="num">命中/失败</th><th class="num">TCP粗分</th><th class="num">权重</th><th>更新</th></tr></thead>
+          <tbody id="subnetBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <section class="card" id="dnsPropCard">
+    <h2>DNS 传播延迟 <span class="sub">写入 DNS 到本机解析命中新 IP 的端到端耗时</span></h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>域名</th><th class="num">样本数</th><th class="num">成功</th><th class="num">中位</th><th class="num">平均</th><th class="num">P95</th><th class="num">最慢</th></tr></thead>
+        <tbody id="dnsPropBody"></tbody>
       </table>
     </div>
   </section>
@@ -333,7 +364,7 @@ details summary { cursor: pointer; color: var(--text-secondary); }
     <h2>优选历史 <span class="sub">最近 50 次</span></h2>
     <div class="table-wrap scroll">
       <table>
-        <thead><tr><th>完成时间</th><th>触发原因</th><th>模式</th><th class="num">耗时</th><th class="num">抽样</th><th class="num">第1轮</th><th class="num">第2轮</th><th class="num">粗筛</th><th class="num">HTTP 通过</th><th>结果</th></tr></thead>
+        <thead><tr><th>完成时间</th><th>触发原因</th><th>模式</th><th class="num">耗时</th><th class="num">抽样</th><th class="num">TCP通过</th><th class="num">粗筛</th><th class="num">HTTP 通过</th><th>结果</th></tr></thead>
         <tbody id="runsBody"></tbody>
       </table>
     </div>
@@ -508,8 +539,41 @@ details summary { cursor: pointer; color: var(--text-secondary); }
     if (status.historyVersion !== state.historyVersion) {
       state.historyVersion = status.historyVersion;
       await refreshHistory();
+      refreshDnsPropagation().catch(() => {});
     } else {
       renderRunDetail();
+    }
+  }
+
+  async function refreshDnsPropagation() {
+    const card = $('dnsPropCard');
+    if (!card) return;
+    const response = await api('/api/dns-propagation');
+    if (!response.ok) {
+      card.hidden = true;
+      return;
+    }
+    const data = await response.json();
+    card.hidden = !data.enabled;
+    const body = $('dnsPropBody');
+    if (!body) return;
+    body.replaceChildren();
+    const rows = [];
+    if (data.overall && data.overall.count > 0) rows.push(data.overall);
+    for (const item of (data.byDomain || [])) rows.push(item);
+    if (rows.length === 0) {
+      body.append(el('tr', null, el('td', { colspan: '7', class: 'empty', text: '暂无 DNS 传播采样记录' })));
+      return;
+    }
+    for (const item of rows) {
+      body.append(el('tr', null,
+        el('td', { class: item.domain === '全部' ? '' : 'mono', text: item.domain }),
+        el('td', { class: 'num', text: String(item.count) }),
+        el('td', { class: 'num', text: String(item.success) }),
+        el('td', { class: 'num', text: item.medianMs != null ? `${(item.medianMs / 1000).toFixed(1)}s` : '—' }),
+        el('td', { class: 'num', text: item.meanMs != null ? `${(item.meanMs / 1000).toFixed(1)}s` : '—' }),
+        el('td', { class: 'num', text: item.p95Ms != null ? `${(item.p95Ms / 1000).toFixed(1)}s` : '—' }),
+        el('td', { class: 'num', text: item.maxMs != null ? `${(item.maxMs / 1000).toFixed(1)}s` : '—' })));
     }
   }
 
@@ -599,6 +663,8 @@ details summary { cursor: pointer; color: var(--text-secondary); }
 
     renderAssigned(status);
     renderSeedPool(status);
+    renderHealthEvents(status);
+    renderSubnetSummary(status);
     tick();
   }
 
@@ -613,7 +679,7 @@ details summary { cursor: pointer; color: var(--text-secondary); }
     if (status.nextCheckAt) {
       const remaining = new Date(status.nextCheckAt).getTime() - serverNow();
       $('tileNext').textContent = fmtCountdown(remaining);
-      $('tileNextMeta').textContent = `${fmtDateTime(status.nextCheckAt)} 复检已分配 IP`;
+      $('tileNextMeta').textContent = `${fmtDateTime(status.nextCheckAt)} 开始下一轮优选`;
     } else {
       $('tileNext').textContent = '—';
       $('tileNextMeta').textContent = phase.busy ? '当前任务完成后开始计时' : ' ';
@@ -624,7 +690,7 @@ details summary { cursor: pointer; color: var(--text-secondary); }
     const body = $('assignedBody');
     body.replaceChildren();
     if (status.assignedIps.length === 0) {
-      body.append(el('tr', null, el('td', { colspan: '7', class: 'empty', text: '暂无已分配 IP' })));
+      body.append(el('tr', null, el('td', { colspan: '8', class: 'empty', text: '暂无已分配 IP' })));
       return;
     }
     for (const item of status.assignedIps) {
@@ -661,6 +727,62 @@ details summary { cursor: pointer; color: var(--text-secondary); }
         el('td', { class: 'num', text: fmtMs(item.delayMs) }),
         el('td', { class: 'muted', text: item.lastSeen || '—' })));
     });
+  }
+
+  function renderHealthEvents(status) {
+    const body = $('healthBody');
+    if (!body) return;
+    body.replaceChildren();
+    const events = status.healthEvents || [];
+    if (events.length === 0) {
+      body.append(el('tr', null, el('td', { colspan: '5', class: 'empty', text: '暂无健康监测或快切事件' })));
+      return;
+    }
+    for (const ev of events) {
+      const isGood = ev.type === '解除黄牌';
+      const isBad = ev.type === '黄牌' || ev.type === '灾备切换';
+      const ipText = ev.targetIp ? `${ev.ip} → ${ev.targetIp}` : (ev.ip || '—');
+      const metric = ev.latencyMs != null
+        ? (ev.thresholdMs != null ? `${fmtMs(ev.latencyMs)} / ${fmtMs(ev.thresholdMs)}` : fmtMs(ev.latencyMs))
+        : '—';
+      body.append(el('tr', null,
+        el('td', { class: 'muted', text: fmtDateTime(ev.time) }),
+        el('td', null, el('span', { class: `status ${isGood ? 'good' : isBad ? 'bad' : ''}`, text: ev.type })),
+        el('td', { class: 'mono', text: ipText }),
+        el('td', { class: 'num', text: metric }),
+        el('td', { class: 'muted', text: ev.message || '—' })));
+    }
+  }
+
+  function renderSubnetSummary(status) {
+    const meta = $('subnetMeta');
+    const body = $('subnetBody');
+    if (!body) return;
+    body.replaceChildren();
+    const summary = status.subnetSummary;
+    if (!summary) {
+      if (meta) meta.textContent = '尚未加载';
+      body.append(el('tr', null, el('td', { colspan: '7', class: 'empty', text: '暂无网段评分数据' })));
+      return;
+    }
+    if (meta) {
+      meta.textContent = `已记录 ${summary.recordedSubnets}/${summary.totalSubnets} 个 /24 网段（HTTP 命中 ${summary.HttpHitSubnets ?? summary.httpHitSubnets} 个）`;
+    }
+    const items = summary.topSubnets || [];
+    if (items.length === 0) {
+      body.append(el('tr', null, el('td', { colspan: '7', class: 'empty', text: '暂无网段评分数据' })));
+      return;
+    }
+    for (const item of items) {
+      body.append(el('tr', null,
+        el('td', { class: 'mono', text: item.subnet }),
+        el('td', { class: 'num', text: Number(item.score).toFixed(1) }),
+        el('td', { class: 'num', text: item.bestScore > 0 ? Number(item.bestScore).toFixed(1) : '—' }),
+        el('td', { class: 'num', text: `${item.hits}/${item.failures}` }),
+        el('td', { class: 'num', text: item.tcpScore > 0 ? Number(item.tcpScore).toFixed(1) : '—' }),
+        el('td', { class: 'num', text: `${Number(item.weightPct).toFixed(2)}%` }),
+        el('td', { class: 'muted', text: item.lastSeen || '—' })));
+    }
   }
 
   // ---------- 设置 ----------
@@ -1025,7 +1147,7 @@ details summary { cursor: pointer; color: var(--text-secondary); }
     body.replaceChildren();
     const runs = (state.history ? state.history.runs : []).slice(-50).reverse();
     if (runs.length === 0) {
-      body.append(el('tr', null, el('td', { colspan: '10', class: 'empty', text: '暂无优选记录' })));
+      body.append(el('tr', null, el('td', { colspan: '9', class: 'empty', text: '暂无优选记录' })));
       return;
     }
     for (const run of runs) {
@@ -1041,7 +1163,6 @@ details summary { cursor: pointer; color: var(--text-secondary); }
         el('td', { class: 'num', text: fmtDuration(duration) }),
         el('td', { class: 'num', text: run.sampled }),
         el('td', { class: 'num', text: run.firstRoundPassed }),
-        el('td', { class: 'num', text: run.secondRoundPassed }),
         el('td', { class: 'num', text: run.coarseCandidates ? `${run.coarsePassed}/${run.coarseCandidates}` : '-' }),
         el('td', { class: 'num', text: `${run.httpPassed}/${run.httpCandidates}` }),
         el('td', null, statusBadge(ok, '', ''), ' ', el('span', { class: ok ? 'mono' : 'muted', text: result }))));
@@ -1073,9 +1194,8 @@ details summary { cursor: pointer; color: var(--text-secondary); }
       stat('触发', run.trigger),
       stat('模式', run.mode),
       stat('抽样', run.sampled),
-      stat('第1轮通过', run.firstRoundPassed),
-      stat('第2轮通过', run.secondRoundPassed),
-      stat('子网缓存', `${run.cachedPassed}/${run.cachedSampled}`),
+      stat('TCP通过', run.firstRoundPassed),
+      stat('粗筛', run.coarseCandidates ? `${run.coarsePassed}/${run.coarseCandidates}` : '—'),
       stat('HTTP 通过', `${run.httpPassed}/${run.httpCandidates}`));
     if (run.finishedAt) {
       progress.append(stat('耗时', fmtDuration(new Date(run.finishedAt) - new Date(run.startedAt))));

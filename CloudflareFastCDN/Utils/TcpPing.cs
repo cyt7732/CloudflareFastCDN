@@ -1,87 +1,81 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
+﻿using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace CloudflareFastCDN.Utils
 {
     public class TcpPing
     {
         private const int TcpConnectTimeout = 1000;
-        private const int MaxRoutine = 1000;
+        private const int DefaultTcpPort = 443;
 
-        private static int TcpPort = 443;
-        private static int PingCount = 4;
-
-        private List<IPAddress> ips;
-        private List<PingData> csv;
-        private SemaphoreSlim semaphore;
+        private readonly int _tcpPort;
+        private readonly int _pingCount;
+        private readonly List<IPAddress> _ips;
+        private readonly List<PingData> _csv;
+        private readonly SemaphoreSlim _semaphore;
 
         public TcpPing(List<IPAddress> ipList, int pingCount = 4)
+            : this(ipList, pingCount, DefaultTcpPort)
         {
-            PingCount = pingCount;
-            ips = ipList;
-            csv = new List<PingData>();
-            semaphore = new SemaphoreSlim(Math.Max(1, AppConfig.PingThreads));
         }
 
+        internal TcpPing(List<IPAddress> ipList, int pingCount, int port)
+        {
+            _pingCount = Math.Max(1, pingCount);
+            _tcpPort = port > 0 ? port : DefaultTcpPort;
+            _ips = ipList;
+            _csv = new List<PingData>();
+            _semaphore = new SemaphoreSlim(Math.Max(1, AppConfig.PingThreads));
+        }
 
         public async Task<List<PingData>> RunAsync()
         {
-            if (!ips.Any())
+            if (!_ips.Any())
             {
-                return csv;
+                return _csv;
             }
 
-            Console.WriteLine($"开始Tcping，端口{TcpPort})");
+            var sw = Stopwatch.StartNew();
+            Console.WriteLine($"开始 TCP 快筛（端口 {_tcpPort}，共 {_ips.Count} 个 IP，并发 {AppConfig.PingThreads}）");
 
-            var tasks = ips.Select(ip => Start(ip)).ToArray();
+            var tasks = _ips.Select(ip => Start(ip)).ToArray();
             await Task.WhenAll(tasks);
 
-            csv.Sort((a, b) =>  a.Delay.TotalMicroseconds.CompareTo(b.Delay.TotalMicroseconds));
-            return csv;
+            _csv.Sort((a, b) => a.Delay.TotalMicroseconds.CompareTo(b.Delay.TotalMicroseconds));
+            Console.WriteLine($"TCP 快筛响应：{_csv.Count}/{_ips.Count}，耗时 {sw.Elapsed.TotalSeconds:0.0} 秒");
+            return _csv;
         }
 
         private async Task Start(IPAddress ip)
         {
-            await semaphore.WaitAsync();
+            await _semaphore.WaitAsync();
             try
             {
                 await TcpingHandler(ip);
             }
             finally
             {
-                semaphore.Release();
+                _semaphore.Release();
             }
         }
 
         private async Task<(bool, TimeSpan)> Tcping(IPAddress ip)
         {
-            var startTime = DateTime.Now;
-            var fullAddress = new IPEndPoint(ip, TcpPort);
+            using var client = new TcpClient(ip.AddressFamily);
+            using var cts = new CancellationTokenSource(TcpConnectTimeout);
+            var sw = Stopwatch.StartNew();
 
-            using (var client = new TcpClient())
+            try
             {
-                try
-                {
-                    var connectTask = client.ConnectAsync(fullAddress.Address, fullAddress.Port);
-                    var success = await Task.WhenAny(connectTask, Task.Delay(TcpConnectTimeout)) == connectTask;
-                    if (!success)
-                    {
-                        return (false, TimeSpan.Zero);
-                    }
-                }
-                catch
-                {
-                    return (false, TimeSpan.Zero);
-                }
+                await client.ConnectAsync(ip, _tcpPort, cts.Token);
+                sw.Stop();
+                return (true, sw.Elapsed);
             }
-
-            var duration = DateTime.Now - startTime;
-            return (true, duration);
+            catch
+            {
+                return (false, TimeSpan.Zero);
+            }
         }
 
         private async Task<(int, TimeSpan)> CheckConnection(IPAddress ip)
@@ -89,7 +83,7 @@ namespace CloudflareFastCDN.Utils
             int recv = 0;
             TimeSpan totalDelay = TimeSpan.Zero;
 
-            for (int i = 0; i < PingCount; i++)
+            for (int i = 0; i < _pingCount; i++)
             {
                 var (ok, delay) = await Tcping(ip);
                 if (ok)
@@ -104,10 +98,13 @@ namespace CloudflareFastCDN.Utils
 
         private void AppendIPData(PingData data)
         {
-            lock (csv)
+            lock (_csv)
             {
-                Console.WriteLine($"完成测试 {data.IP} 延时{data.Delay.TotalMilliseconds:00}ms 丢包:{data.Sended - data.Received}");
-                csv.Add(data);
+                if (AppConfig.VerboseTcpLog)
+                {
+                    Console.WriteLine($"完成测试 {data.IP} 延时{data.Delay.TotalMilliseconds:00}ms 丢包:{data.Sended - data.Received}");
+                }
+                _csv.Add(data);
             }
         }
 
@@ -120,7 +117,7 @@ namespace CloudflareFastCDN.Utils
             var data = new PingData
             {
                 IP = ip,
-                Sended = PingCount,
+                Sended = _pingCount,
                 Received = recv,
                 Delay = TimeSpan.FromMilliseconds(totalDelay.TotalMilliseconds / recv)
             };

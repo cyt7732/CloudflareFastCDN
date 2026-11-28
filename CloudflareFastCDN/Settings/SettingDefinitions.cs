@@ -56,11 +56,12 @@ namespace CloudflareFastCDN.Settings
             new("ALIBABACLOUD_DOMAINS3", GroupAlibabaCloud, "第 3 名 IP 的域名", SettingType.DomainList, "", "使用优选第 3 名 IP 更新的域名", AffectsDns: true),
 
             new("MAX_IPS", GroupSelection, "每轮抽样 IP 数", SettingType.Integer, "400", "每轮全量优选从 Cloudflare 网段中最多抽样的 IP 数量", Min: 1, Max: 10000),
-            new("PING_THREADS", GroupSelection, "Ping 并发数", SettingType.Integer, "8", "ICMP / TCP Ping 的并发线程数", Min: 1, Max: 256),
-            new("PING_INTERVAL_MS", GroupSelection, "Ping 间隔（毫秒）", SettingType.Integer, "150", "同一 IP 两次 Ping 之间的间隔", Min: 1, Max: 10000),
+            new("PING_THREADS", GroupSelection, "Ping 并发数", SettingType.Integer, "8", "TCP Ping 的并发线程数", Min: 1, Max: 256),
+            new("PING_INTERVAL_MS", GroupSelection, "Ping 间隔（毫秒）", SettingType.Integer, "150", "兼容保留项，当前 TCP 快筛不使用固定间隔", Min: 1, Max: 10000),
             new("BANDWIDTH_PRIORITY", GroupSelection, "带宽优先", SettingType.Boolean, "false", "开启后下载 /speedtest 测速并按带宽排序，测速失败自动回退为延迟优先"),
             new("UPDATE_IP_LIST", GroupSelection, "启动时更新 IP 段", SettingType.Boolean, "false", "启动时从 Cloudflare 官方更新 IPv4 网段列表", RestartRequired: true),
             new("COLD_MEDIAN_THRESHOLD_MS", GroupSelection, "冷启动中位门槛(ms)", SettingType.Integer, "700", "冷启动探测中位延时超过此值判不通过；链路偏慢的线路(如部分联通/企业网)可调高，默认700", Min: 100, Max: 20000),
+            new("VERBOSE_TCP_LOG", GroupSelection, "详尽 TCP 单 IP 日志", SettingType.Boolean, "false", "开启后输出每个通过 TCP 快筛的 IP 详情（关闭时只输出汇总，避免刷屏冲空日志窗口）"),
 
             new("HTTP_PROBE_URL", GroupHttp, "HTTP 验证地址", SettingType.Url, "https://www.visa.cn/", "建议使用已开启 Cloudflare 代理（黄云）的自有站点"),
             new("HTTP_PROBE_HEADERS", GroupHttp, "附加请求头", SettingType.Headers, "", "HTTP 验证和测速请求附加的请求头，每行一个，格式为 Header-Name: Value"),

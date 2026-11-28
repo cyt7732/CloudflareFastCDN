@@ -332,6 +332,7 @@ namespace CloudflareFastCDN.Settings
             AppConfig.MaxIps = ParseNonZeroIntWithDefault(Value("MAX_IPS"), 400);
             AppConfig.ColdMedianThresholdMs = ParsePositiveIntWithDefault(Value("COLD_MEDIAN_THRESHOLD_MS"), 700);
             AppConfig.PingIntervalMs = ParseNonZeroIntWithDefault(Value("PING_INTERVAL_MS"), 150);
+            AppConfig.VerboseTcpLog = ParseBoolWithDefault(Value("VERBOSE_TCP_LOG"), false);
             var httpProbeUrl = Value("HTTP_PROBE_URL");
             AppConfig.HttpProbeUrl = string.IsNullOrWhiteSpace(httpProbeUrl) ? "https://www.visa.cn/" : httpProbeUrl;
             AppConfig.HttpProbeHeaders = ParseHeaderList(Value("HTTP_PROBE_HEADERS"), logInvalid: true);

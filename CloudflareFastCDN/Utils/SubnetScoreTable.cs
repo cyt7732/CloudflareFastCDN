@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -8,11 +9,17 @@ namespace CloudflareFastCDN.Utils
     {
         public string Subnet { get; set; } = string.Empty;
 
-        /// <summary>HTTP 验证出的最好评分（权威值，有它就优先用它）。</summary>
+        /// <summary>HTTP 验证出的历史最好评分（保留作参考与旧数据兼容）。</summary>
         public double BestScore { get; set; }
+
+        /// <summary>HTTP 验证通过后的滑动评分（EMA + 失败回拉），实际参与抽样加权。</summary>
+        public double HttpScore { get; set; }
 
         /// <summary>HTTP 验证通过次数。</summary>
         public int Hits { get; set; }
+
+        /// <summary>HTTP 精测失败/冷启动淘汰次数。</summary>
+        public int Failures { get; set; }
 
         /// <summary>TCP 快筛粗分的运行平均。</summary>
         public double TcpScore { get; set; }
@@ -23,19 +30,33 @@ namespace CloudflareFastCDN.Utils
         public string LastSeen { get; set; } = string.Empty;
     }
 
+    public sealed class SubnetEntrySnapshot
+    {
+        public string Subnet { get; init; } = string.Empty;
+        public double Score { get; init; }
+        public double BestScore { get; init; }
+        public int Hits { get; init; }
+        public int Failures { get; init; }
+        public double TcpScore { get; init; }
+        public double WeightPct { get; init; }
+        public string LastSeen { get; init; } = string.Empty;
+    }
+
+    public sealed class SubnetSummarySnapshot
+    {
+        public int TotalSubnets { get; init; }
+        public int RecordedSubnets { get; init; }
+        public int HttpHitSubnets { get; init; }
+        public List<SubnetEntrySnapshot> TopSubnets { get; init; } = new();
+    }
+
     /// <summary>
     /// 网段分数表：给每个 /24 网段一个分数，抽样时按 1/分数^3 加权。
     ///
     /// 分数来源分两级：
-    ///   1. HTTP 验证过（Hits &gt; 0）→ 用该网段出过的最好评分，这是权威值
+    ///   1. HTTP 验证过（Hits &gt; 0）→ 用滑动评分 HttpScore（兼容旧字段 BestScore），失败会真实回拉惩罚，并随时间向默认分衰减
     ///   2. 只有 TCP 粗测        → 用粗分的运行平均
     ///   3. 从没抽到过           → DefaultScore（500）
-    ///
-    /// 粗分不是精确测量，只用来做方向性判断：本轮 1000 个抽样按延时排序，
-    /// 分位数线性映射到 [240, 900]，中位数正好等于 500。
-    /// 这样「未探索」和「中游网段」权重相当，缩圈是一轮一轮慢慢收的。
-    ///
-    /// 全量网段清单启动时从 ip.txt 展开（约 5955 个 /24）。
     /// </summary>
     public class SubnetScoreTable
     {
@@ -48,10 +69,25 @@ namespace CloudflareFastCDN.Utils
         /// <summary>TCP 粗分运行平均的窗口：最多算最近 8 个样本，保证能跟着网络变化调整。</summary>
         private const int TcpAverageWindow = 8;
 
+        /// <summary>HTTP 命中的 EMA 更新权重。</summary>
+        private const double HttpEmaAlpha = 0.35;
+
+        /// <summary>HTTP 精测失败时的回拉权重与惩罚分。</summary>
+        private const double HttpFailureAlpha = 0.25;
+        private const double HttpFailurePenaltyScore = 750;
+
+        /// <summary>分数向 DefaultScore 衰减的半衰期（天）。</summary>
+        private const double DecayHalfLifeDays = 7.0;
+
+        private const double MinEffectiveScore = 100;
+        private const double MaxEffectiveScore = 900;
+
         /// <summary>记录条数上限，仅防脏数据无限膨胀（全量网段约 5955）。</summary>
         private const int MaxEntries = 12000;
 
-        private static readonly string TableFile =
+        private static readonly object FileLock = new();
+
+        internal static string TableFilePath { get; set; } =
             File.Exists("/.dockerenv") ? "/data/subnet_scores.json" : "subnet_scores.json";
 
         private Dictionary<string, SubnetScoreRecord> _entries = new();
@@ -78,21 +114,24 @@ namespace CloudflareFastCDN.Utils
 
         private void LoadEntries()
         {
-            if (!File.Exists(TableFile))
-                return;
+            lock (FileLock)
+            {
+                if (!File.Exists(TableFilePath))
+                    return;
 
-            try
-            {
-                var json = File.ReadAllText(TableFile);
-                var list = JsonSerializer.Deserialize<List<SubnetScoreRecord>>(json) ?? new();
-                _entries = list
-                    .Where(item => !string.IsNullOrEmpty(item.Subnet))
-                    .GroupBy(item => item.Subnet)
-                    .ToDictionary(group => group.Key, group => group.First());
-            }
-            catch
-            {
-                _entries = new();
+                try
+                {
+                    var json = File.ReadAllText(TableFilePath);
+                    var list = JsonSerializer.Deserialize<List<SubnetScoreRecord>>(json) ?? new();
+                    _entries = list
+                        .Where(item => !string.IsNullOrEmpty(item.Subnet))
+                        .GroupBy(item => item.Subnet)
+                        .ToDictionary(group => group.Key, group => group.First());
+                }
+                catch
+                {
+                    _entries = new();
+                }
             }
         }
 
@@ -159,22 +198,46 @@ namespace CloudflareFastCDN.Utils
         }
 
         /// <summary>
-        /// 网段的当前分数：有 HTTP 成绩用 HTTP 的，其次用 TCP 粗测平均，都没有给默认分。
+        /// 网段的当前有效分数：
+        ///   有 HTTP 命中 → 使用滑动评分 HttpScore（旧数据回退 BestScore），并随时间向默认分衰减
+        ///   只有 TCP 粗测 → 使用 TCP 粗分，并随时间向默认分衰减
+        ///   未记录       → DefaultScore（500）
         /// </summary>
-        private double ScoreOf(string subnet)
+        internal double ScoreOf(string subnet, DateTimeOffset? now = null)
         {
-            if (_entries.TryGetValue(subnet, out var record))
+            if (!_entries.TryGetValue(subnet, out var record))
+                return DefaultScore;
+
+            double baseScore;
+            if (record.Hits > 0 && (record.HttpScore > 0 || record.BestScore > 0))
             {
-                if (record.Hits > 0 && record.BestScore > 0)
-                    return record.BestScore;
-                if (record.TcpSamples > 0 && record.TcpScore > 0)
-                    return record.TcpScore;
+                baseScore = record.HttpScore > 0 ? record.HttpScore : record.BestScore;
             }
-            return DefaultScore;
+            else if (record.TcpSamples > 0 && record.TcpScore > 0)
+            {
+                baseScore = record.TcpScore;
+            }
+            else
+            {
+                return DefaultScore;
+            }
+
+            if (DateTime.TryParse(record.LastSeen, CultureInfo.InvariantCulture, DateTimeStyles.None, out var lastSeen))
+            {
+                var refTime = now.HasValue ? now.Value.DateTime : TimestampedConsole.Now.DateTime;
+                var ageDays = (refTime - lastSeen).TotalDays;
+                if (ageDays > 1.0)
+                {
+                    var decay = Math.Pow(0.5, ageDays / DecayHalfLifeDays);
+                    baseScore = DefaultScore + (baseScore - DefaultScore) * decay;
+                }
+            }
+
+            return Math.Clamp(baseScore, MinEffectiveScore, MaxEffectiveScore);
         }
 
         /// <summary>
-        /// 记录一次命中：该网段出了个通过验证的 IP。
+        /// 记录一次命中：该网段出了个通过验证的 IP（同时更新历史最佳 BestScore 与滑动评分 HttpScore）。
         /// </summary>
         public void RecordHit(IPAddress ip, double score)
         {
@@ -182,12 +245,19 @@ namespace CloudflareFastCDN.Utils
             if (subnet == null)
                 return;
 
+            var nowText = TimestampedConsole.Now.ToString("yyyy-MM-dd HH:mm:ss");
             if (_entries.TryGetValue(subnet, out var record))
             {
+                var prior = record.HttpScore > 0
+                    ? record.HttpScore
+                    : (record.BestScore > 0 ? record.BestScore : score);
+                record.HttpScore = record.Hits == 0
+                    ? score
+                    : prior * (1 - HttpEmaAlpha) + score * HttpEmaAlpha;
                 record.Hits++;
                 if (score < record.BestScore || record.BestScore <= 0)
                     record.BestScore = score;
-                record.LastSeen = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                record.LastSeen = nowText;
             }
             else
             {
@@ -195,8 +265,9 @@ namespace CloudflareFastCDN.Utils
                 {
                     Subnet = subnet,
                     BestScore = score,
+                    HttpScore = score,
                     Hits = 1,
-                    LastSeen = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                    LastSeen = nowText
                 };
             }
 
@@ -205,7 +276,42 @@ namespace CloudflareFastCDN.Utils
         }
 
         /// <summary>
-        /// 记录一次粗测样本（TCP 快筛延时换算的粗分，或 HTTP 验证失败记的差评）。
+        /// 记录一次 HTTP 精测失败或冷启动淘汰：直接把该网段的 HttpScore 与 TcpScore 往惩罚分拉高，
+        /// 解决「曾经命中过 1 次就把低分锁死、HTTP 失败惩罚被忽略」的僵尸网段问题。
+        /// </summary>
+        public void RecordHttpFailure(IPAddress ip, double penaltyScore = HttpFailurePenaltyScore)
+        {
+            var subnet = GetSubnet24(ip);
+            if (subnet == null)
+                return;
+
+            var nowText = TimestampedConsole.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            if (!_entries.TryGetValue(subnet, out var record))
+            {
+                record = new SubnetScoreRecord { Subnet = subnet };
+                _entries[subnet] = record;
+            }
+
+            record.Failures++;
+            if (record.Hits > 0)
+            {
+                var prior = record.HttpScore > 0
+                    ? record.HttpScore
+                    : (record.BestScore > 0 ? record.BestScore : DefaultScore);
+                record.HttpScore = Math.Min(MaxEffectiveScore, prior * (1 - HttpFailureAlpha) + penaltyScore * HttpFailureAlpha);
+            }
+
+            var window = Math.Min(record.TcpSamples, TcpAverageWindow - 1);
+            record.TcpScore = (record.TcpScore * window + penaltyScore) / (window + 1);
+            record.TcpSamples++;
+            record.LastSeen = nowText;
+
+            InvalidateWeights();
+            TrimIfNeeded();
+        }
+
+        /// <summary>
+        /// 记录一次粗测样本（TCP 快筛延时换算的粗分）。
         /// 做限定窗口的运行平均，单个样本的抖动不会把整段 /24 带偏。
         /// </summary>
         public void RecordSample(IPAddress ip, double coarseScore)
@@ -223,7 +329,7 @@ namespace CloudflareFastCDN.Utils
             var window = Math.Min(record.TcpSamples, TcpAverageWindow - 1);
             record.TcpScore = (record.TcpScore * window + coarseScore) / (window + 1);
             record.TcpSamples++;
-            record.LastSeen = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            record.LastSeen = TimestampedConsole.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
             InvalidateWeights();
             TrimIfNeeded();
@@ -235,9 +341,7 @@ namespace CloudflareFastCDN.Utils
                 return;
 
             var worst = _entries.Values
-                .OrderByDescending(item => item.Hits > 0 && item.BestScore > 0
-                    ? item.BestScore
-                    : item.TcpSamples > 0 && item.TcpScore > 0 ? item.TcpScore : DefaultScore)
+                .OrderByDescending(item => ScoreOf(item.Subnet))
                 .ThenBy(item => item.Hits)
                 .First();
             _entries.Remove(worst.Subnet);
@@ -267,6 +371,48 @@ namespace CloudflareFastCDN.Utils
             _cumulative = cumulative;
             _totalWeight = acc;
             _cumulativeCount = _subnets.Count;
+        }
+
+        /// <summary>
+        /// 返回网段表汇总及当前有效评分最优的前 N 个网段，供 Web 页面可视化。
+        /// </summary>
+        public SubnetSummarySnapshot GetSnapshot(int topN = 15)
+        {
+            EnsureWeights();
+            var totalWeight = _totalWeight > 0
+                ? _totalWeight
+                : _entries.Values.Sum(r => 1.0 / Math.Pow(ScoreOf(r.Subnet), ScorePower));
+
+            var httpHitCount = _entries.Values.Count(r => r.Hits > 0);
+            var top = _entries.Values
+                .Select(r =>
+                {
+                    var eff = ScoreOf(r.Subnet);
+                    var weightPct = totalWeight > 0 ? (1.0 / Math.Pow(eff, ScorePower)) / totalWeight * 100.0 : 0;
+                    return new SubnetEntrySnapshot
+                    {
+                        Subnet = r.Subnet,
+                        Score = Math.Round(eff, 1),
+                        BestScore = Math.Round(r.BestScore, 1),
+                        Hits = r.Hits,
+                        Failures = r.Failures,
+                        TcpScore = Math.Round(r.TcpScore, 1),
+                        WeightPct = Math.Round(weightPct, 2),
+                        LastSeen = r.LastSeen
+                    };
+                })
+                .OrderBy(item => item.Score)
+                .ThenByDescending(item => item.Hits)
+                .Take(Math.Max(1, topN))
+                .ToList();
+
+            return new SubnetSummarySnapshot
+            {
+                TotalSubnets = _subnets.Count,
+                RecordedSubnets = _entries.Count,
+                HttpHitSubnets = httpHitCount,
+                TopSubnets = top
+            };
         }
 
         /// <summary>
@@ -329,17 +475,17 @@ namespace CloudflareFastCDN.Utils
 
         public void Save()
         {
-            try
+            lock (FileLock)
             {
-                var dir = Path.GetDirectoryName(TableFile);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
-                var json = JsonSerializer.Serialize(_entries.Values.ToList(), new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(TableFile, json);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"保存网段分数表失败: {ex.Message}");
+                try
+                {
+                    var json = JsonSerializer.Serialize(_entries.Values.ToList(), new JsonSerializerOptions { WriteIndented = true });
+                    AtomicFile.WriteAllText(TableFilePath, json);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"保存网段分数表失败: {ex.Message}");
+                }
             }
         }
     }

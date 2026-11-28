@@ -29,11 +29,29 @@ namespace CloudflareFastCDN.Services
             _line = string.IsNullOrWhiteSpace(line) ? DefaultRecordLine : line.Trim();
             _httpClient = new HttpClient
             {
-                BaseAddress = new Uri(Endpoint)
+                BaseAddress = new Uri(Endpoint),
+                Timeout = TimeSpan.FromSeconds(15)
             };
         }
 
         public string ProviderName => "TencentCloud";
+
+        public async Task<IReadOnlyList<string>> GetARecordIps(string fullDomain)
+        {
+            var resolvedDomain = await ResolveDomainAsync(fullDomain);
+            if (resolvedDomain == null)
+            {
+                return Array.Empty<string>();
+            }
+
+            var existingRecords = await GetDnsRecordsAsync(resolvedDomain.Value.RootDomain, resolvedDomain.Value.RecordName);
+            return existingRecords
+                .Where(record => string.Equals(record.Line, _line, StringComparison.OrdinalIgnoreCase))
+                .Select(record => record.Value)
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
 
         public async Task<bool> AddOrUpdateARecord(string fullDomain, string ipAddress)
         {

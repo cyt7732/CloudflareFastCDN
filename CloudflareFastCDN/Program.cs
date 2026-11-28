@@ -10,12 +10,6 @@ namespace CloudflareFastCDN
     internal class Program
     {
         private const int FirstRoundPingCount = 4;
-        private const int SecondRoundPingCount = 5;
-        private const int SecondRoundMaxPacketLoss = 1;
-        private const double SecondRoundCandidateRatio = 0.25d;
-        private const int FinalHttpCandidateCount = 10;
-        private const int FinalSecondRoundCandidateCount = 7;
-        private const int FinalCachedCandidateCount = 3;
         private const int HttpProbeCount = 5;
         private const int HttpMinSuccessCount = 4;
         private const double AssignedDelayMaxMultiplier = 2d;
@@ -27,51 +21,45 @@ namespace CloudflareFastCDN
         // 实测单个候选内部 5~8 秒的探测间隔已经足够，候选之间不需要更长。
         private static readonly TimeSpan FinalCandidateMinInterval = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan FinalCandidateMaxInterval = TimeSpan.FromSeconds(8);
-        private const int SubnetProbePingCount = 2;
-        private const int SubnetSampleCount = 6;
         private const int SeedPoolCapacity = 10;    // 种子库容量
 
         // ── 两级验证：并发粗筛 + 串行精测 ────────────────────────────────
         // 串行精测每个候选约 35 秒（5 次探测 + 5~8 秒间隔），是吞吐的唯一瓶颈。
         // 原来 TCP 通过后直接全量串行精测，20 个候选 21 分钟、每小时只能验证 14 个 IP。
         // 现在先用并发粗筛淘汰明显差的，只让少数候选进精测：
-        //   粗筛：60 个候选 × 3 次探测，6 路并发，约 1 分钟
+        //   粗筛：60 个候选 × 2 次探测（1 冷 + 1 热），6 路并发，约 40 秒
         //   精测：8 个粗筛优胜 + 4 个种子 + 当前 IP，串行出精确分
         // 关键约束：并发只用于粗筛，最终排名一定串行精测 ——
         // 并发时互相抢带宽，测出来的是「拥堵环境下的表现」，不能用于切换判定。
         private const int CoarseScreenCandidateCount = 60;   // 每轮粗筛候选数（TCP 通过里延时最低的）
         private const int CoarseScreenConcurrency = 6;       // 粗筛并发路数
-        private const int CoarseScreenProbeCount = 3;        // 粗筛每个候选探测次数（1 冷 + 2 热）
-        private const int CoarseScreenMinSuccess = 2;        // 3 次里至少成功 2 次才算通过粗筛
+        private const int CoarseScreenProbeCount = 2;        // 粗筛每个候选探测次数（1 冷 + 1 热）
+        private const int CoarseScreenMinSuccess = 2;        // 2 次均成功才算通过粗筛
         private const int CoarseScreenPassCount = 8;         // 粗筛后进入精测的数量
         private const int SeedRefineCount = 4;               // 种子库每轮精测数量（不再全测 10 个）
         private const int CoarseScreenFallbackCount = 8;     // 粗筛全军覆没时回退 TCP 前 N 个
         private static readonly TimeSpan CoarseScreenProbeInterval = TimeSpan.FromSeconds(2);
+        private const int BandwidthSpeedTestTopN = 5;        // 开启带宽优先时最多对精测前 N 名测速
 
         // ── 冷启动稳定性门槛 ──────────────────────────────────────────
         // 低频访问每次都是新连接，稳态再快也扛不住「隔几次就给你抽风一个 1.5 秒」。
-        // 精测阶段额外做 3 次全新连接探测（测完整建连+TLS+请求）：
-        //   冷启动中位 > 700ms  → 典型值就已经很慢
-        //   冷启动 cv  > 0.5    → 典型值还行，但忽快忽慢，实测见过 0.36 秒和 1.8 秒交替
+        // 精测阶段共收集 3 次冷启动样本（复用主探测第 1 次 + 补测 2 次全新连接）：
+        //   冷启动中位 > COLD_MEDIAN_THRESHOLD_MS → 典型值就已经很慢
+        //   冷启动 cv  > 0.5                      → 典型值还行，但忽快忽慢
         // 命中任一条件直接判不通过，不让它进排名、更不会被分配。
         private const int ColdProbeCount = 3;
         private static readonly TimeSpan ColdProbeInterval = TimeSpan.FromSeconds(2);
-        private const double ColdMedianThresholdMs = 700;
         private const double ColdCvThreshold = 0.5;
 
-        // ── 当前 IP 健康监测（连续跑模式下的快速纠偏）─────────────────────
-        // 连续跑时主循环被一轮一轮占满（每轮 10~14 分钟），当前 IP 只在每轮精测时被顺带检查，
-        // 踩到坑要等十几分钟才换。这里起一个独立后台任务，专门盯当前 IP：
+        // ── 当前 IP 健康监测（独立后台任务，不占用主流程轮次节奏）──────────
         //   平时每 3 分钟测一次（单次全新连接，测完整首字节）
         //   一旦偏慢 → 黄牌，改成每 1 分钟测一次
         //   连续 3 次偏慢（原本那次 + 黄牌 2 次）→ 直接快速切换
         //   换完回到 3 分钟节奏
-        // 「偏慢」= 单次首字节 > max(基准冷启动 × 1.8, 700ms)，或探测直接失败。
         private static readonly TimeSpan HealthCheckInterval = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan HealthYellowInterval = TimeSpan.FromMinutes(1);
         private const int HealthBadThreshold = 3;
         private const double HealthSlowRatio = 1.8;
-        private const double HealthSlowFloorMs = 700;
 
         /// <summary>保护「读当前 IP → 写 DNS → 写切换状态」这一串动作，避免后台监测和主流程同时改 DNS。</summary>
         private static readonly SemaphoreSlim SwitchLock = new(1, 1);
@@ -117,7 +105,7 @@ namespace CloudflareFastCDN
 
             DashboardState.Initialize();
 
-            // 启动时把磁盘上的种子库加载到管理页面，避免重启后显示为空
+            // 启动时把磁盘上的种子库与网段表加载到管理页面，避免重启后显示为空
             try
             {
                 var startupSeedPool = new SeedPool();
@@ -131,6 +119,17 @@ namespace CloudflareFastCDN
             catch (Exception ex)
             {
                 Console.WriteLine($"加载种子库到管理页面失败：{ex.Message}");
+            }
+
+            try
+            {
+                var startupSubnetTable = new SubnetScoreTable();
+                startupSubnetTable.Load();
+                DashboardState.SetSubnetSummary(startupSubnetTable.GetSnapshot());
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"加载网段分数表到管理页面失败：{ex.Message}");
             }
 
             var webServer = await WebServer.StartAsync();
@@ -434,11 +433,11 @@ namespace CloudflareFastCDN
             var regularInterval = TimeSpan.FromMinutes(AppConfig.RunMinutes);
             if (regularInterval <= TimeSpan.Zero)
             {
-                // 连续跑模式下，如果本轮一个可用 IP 都没选出来（通常是网络异常或整片超时），
+                // 连续跑模式下，如果本轮没有通过门槛的候选 IP（通常是网络异常或整片拥塞），
                 // 必须强制歇一下，否则会「失败 → 立刻重跑 → 再失败」把请求打爆。
-                if (selection.AssignedIps.Count == 0)
+                if (!selection.HadPassedCandidates || selection.AssignedIps.Count == 0)
                 {
-                    Console.WriteLine("本轮没有可用 IP，歇 60 秒后重试（避免空轮死循环）");
+                    Console.WriteLine("本轮没有通过门槛的候选 IP，歇 60 秒后重试（避免空轮死循环）");
                     await Task.Delay(TimeSpan.FromMinutes(1));
                 }
 
@@ -453,7 +452,7 @@ namespace CloudflareFastCDN
             {
                 Console.WriteLine(selection.AssignedIps.Count == 0
                     ? $"等待{AppConfig.RunMinutes}分钟；本轮没有已分配IP，到期后重新优选"
-                    : $"等待{AppConfig.RunMinutes}分钟；到期后先复检{selection.AssignedIps.Count}个已分配IP");
+                    : $"等待{AppConfig.RunMinutes}分钟；到期后开始新一轮优选");
                 var request = await RuntimeControl.WaitAsync(regularInterval);
                 return await HandleWaitFinished(selection, request);
             }
@@ -483,6 +482,20 @@ namespace CloudflareFastCDN
                 if (request.Command != ManualCommand.None || TimestampedConsole.Now >= nextRunAt)
                 {
                     return await HandleWaitFinished(selection, request);
+                }
+
+                // 若等待期间后台健康监测触发了快速切换，同步最新的在用 IP，避免继续测旧 IP
+                var liveState = SwitchState.Load();
+                if (IPAddress.TryParse(liveState.CurrentIp, out var liveIp))
+                {
+                    var currentRank1 = selection.AssignedIps.FirstOrDefault(a => a.Rank == 1);
+                    if (currentRank1 == null || !currentRank1.IP.Equals(liveIp))
+                    {
+                        var updatedList = selection.AssignedIps.Where(a => a.Rank != 1).ToList();
+                        updatedList.Insert(0, new AssignedIp(liveIp, TimeSpan.FromMilliseconds(liveState.CurrentDelayMs), 1, liveState.CurrentScore, liveState.CurrentColdMs));
+                        selection = new SelectionResult(updatedList, selection.HadPassedCandidates);
+                        Console.WriteLine($"补充HTTP检查：同步当前在用 IP 为 {liveIp}");
+                    }
                 }
 
                 if (selection.AssignedIps.Count == 0)
@@ -689,21 +702,48 @@ namespace CloudflareFastCDN
                         continue;
                     }
 
+                    var watchedIp = state.CurrentIp;
                     var badCount = 0;
+                    var lastSlowMs = 0d;
                     while (!ct.IsCancellationRequested)
                     {
-                        var (slow, ms) = await ProbeCurrentOnceAsync(state.CurrentIp);
+                        var latestState = SwitchState.Load();
+                        if (string.IsNullOrEmpty(latestState.CurrentIp) ||
+                            !string.Equals(latestState.CurrentIp, watchedIp, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (badCount > 0)
+                            {
+                                Console.WriteLine($"健康检查：当前 IP 已变更为 {latestState.CurrentIp}，取消对旧 IP {watchedIp} 的黄牌");
+                                DashboardState.RecordHealthEvent("解除黄牌", watchedIp, latestState.CurrentIp, null, null, "当前 IP 已切换，取消旧黄牌");
+                            }
+                            break;
+                        }
+
+                        var (slow, ms, thresholdMs) = await ProbeCurrentOnceAsync(watchedIp, latestState);
                         if (!slow)
                         {
                             if (badCount > 0)
                             {
-                                Console.WriteLine($"健康检查：当前 IP 恢复正常（{ms:0}ms），解除黄牌");
+                                Console.WriteLine($"健康检查：当前 IP {watchedIp} 恢复正常（{ms:0}ms <= {thresholdMs:0}ms），解除黄牌");
+                                DashboardState.RecordHealthEvent("解除黄牌", watchedIp, null, ms, thresholdMs, $"恢复正常（{ms:0}ms <= 阈值 {thresholdMs:0}ms）");
                             }
                             break;
                         }
 
                         badCount++;
-                        Console.WriteLine($"健康检查：当前 IP {state.CurrentIp} 偏慢（{(ms > 0 ? $"{ms:0}ms" : "探测失败")}，{badCount}/{HealthBadThreshold}）");
+                        lastSlowMs = ms;
+                        Console.WriteLine($"健康检查：当前 IP {watchedIp} 偏慢（{(ms > 0 ? $"{ms:0}ms" : "探测失败")} > 阈值 {thresholdMs:0}ms，{badCount}/{HealthBadThreshold}）");
+                        if (badCount == 1)
+                        {
+                            DashboardState.RecordHealthEvent(
+                                "黄牌",
+                                watchedIp,
+                                null,
+                                ms > 0 ? ms : null,
+                                thresholdMs,
+                                ms > 0 ? $"首字节 {ms:0}ms 超过阈值 {thresholdMs:0}ms" : "单次探测失败");
+                        }
+
                         if (badCount >= HealthBadThreshold)
                         {
                             break;
@@ -715,7 +755,7 @@ namespace CloudflareFastCDN
                     if (badCount >= HealthBadThreshold)
                     {
                         Console.WriteLine($"健康检查：连续 {HealthBadThreshold} 次偏慢，触发快速切换");
-                        await QuickSwitchAsync("健康检查连续偏慢");
+                        await QuickSwitchAsync(watchedIp, lastSlowMs, "健康检查连续偏慢");
                     }
                 }
                 catch (OperationCanceledException)
@@ -729,35 +769,76 @@ namespace CloudflareFastCDN
             }
         }
 
-        /// <summary>单次全新连接探测当前 IP，判断是否「偏慢」（超过基准冷启动 1.8 倍或 700ms 下限）。</summary>
-        private static async Task<(bool Slow, double Ms)> ProbeCurrentOnceAsync(string ip)
+        /// <summary>单次全新连接探测当前 IP，判断是否「偏慢」（受基准下限与 1.5×门槛上限保护）。</summary>
+        private static async Task<(bool Slow, double Ms, double ThresholdMs)> ProbeCurrentOnceAsync(string ip, SwitchState state)
         {
+            var threshold = SwitchState.ComputeHealthSlowThreshold(state.CurrentColdMs, AppConfig.ColdMedianThresholdMs, HealthSlowRatio);
             if (!IPAddress.TryParse(ip, out var addr))
             {
-                return (false, 0);
+                return (false, 0, threshold);
             }
-
-            var state = SwitchState.Load();
-            var baseline = state.CurrentColdMs > 0 ? state.CurrentColdMs : 400;
-            var threshold = Math.Max(baseline * HealthSlowRatio, HealthSlowFloorMs);
 
             var httpPing = new Httping();
             var samples = await httpPing.ColdProbeAsync(addr, 1, TimeSpan.Zero);
             if (samples.Count == 0)
             {
-                return (true, 0);
+                return (true, 0, threshold);
             }
 
             var ms = samples[0];
-            return (ms > threshold, ms);
+            return (ms > threshold, ms, threshold);
         }
 
         /// <summary>
         /// 快速切换：从种子库挑评分最好的几个，各测 1 次全新连接，选最快的换上。
-        /// 不做全量优选，几秒内完成；评分先记 0，下一轮全量优选会重测补上真实评分。
+        /// 探测在锁外完成，确认切换时再加锁并校验当前 IP 未被主流程换掉。
         /// </summary>
-        private static async Task QuickSwitchAsync(string reason)
+        private static async Task QuickSwitchAsync(string expectedIp, double triggerSlowMs, string reason)
         {
+            var seedPool = new SeedPool();
+            seedPool.Load();
+            var candidateRecords = seedPool.GetCandidatesForQuickSwitch(expectedIp, 5);
+            if (candidateRecords.Count == 0)
+            {
+                Console.WriteLine("快速切换：种子库没有其他可用 IP，等下一轮全量优选");
+                DashboardState.RecordHealthEvent("快切跳过", expectedIp, null, triggerSlowMs > 0 ? triggerSlowMs : null, null, "种子库无其他可用 IP");
+                return;
+            }
+
+            var httpPing = new Httping();
+            var measured = new List<(IPAddress Ip, double Ms, SeedRecord Record)>();
+            foreach (var record in candidateRecords)
+            {
+                if (!IPAddress.TryParse(record.Ip, out var ip))
+                {
+                    continue;
+                }
+
+                var samples = await httpPing.ColdProbeAsync(ip, 1, TimeSpan.Zero);
+                if (samples.Count > 0)
+                {
+                    measured.Add((ip, samples[0], record));
+                }
+            }
+
+            if (measured.Count == 0)
+            {
+                Console.WriteLine("快速切换：种子库 IP 全部不可用，等下一轮全量优选");
+                DashboardState.RecordHealthEvent("快切跳过", expectedIp, null, triggerSlowMs > 0 ? triggerSlowMs : null, null, "种子库候选全部探测失败");
+                return;
+            }
+
+            measured.Sort((a, b) => a.Ms.CompareTo(b.Ms));
+            var best = measured[0];
+            if (triggerSlowMs > 0 && best.Ms >= triggerSlowMs)
+            {
+                Console.WriteLine($"快速切换跳过：种子库最优 {best.Ip}（{best.Ms:0}ms）未快于当前 {expectedIp}（{triggerSlowMs:0}ms）");
+                DashboardState.RecordHealthEvent("快切跳过", expectedIp, best.Ip.ToString(), best.Ms, triggerSlowMs, $"种子最优 {best.Ms:0}ms 未快于当前 {triggerSlowMs:0}ms");
+                return;
+            }
+
+            Console.WriteLine($"快速切换选择：{best.Ip}（首字节 {best.Ms:0}ms，候选 {measured.Count} 个）");
+
             if (!await SwitchLock.WaitAsync(TimeSpan.FromMinutes(2)))
             {
                 Console.WriteLine("快速切换：主流程正在改 DNS，跳过本次，等下一轮全量优选");
@@ -767,41 +848,11 @@ namespace CloudflareFastCDN
             try
             {
                 var state = SwitchState.Load();
-                var currentIp = state.CurrentIp;
-
-                var seedPool = new SeedPool();
-                seedPool.Load();
-                var candidates = seedPool.GetIPs()
-                    .Where(ip => !string.Equals(ip.ToString(), currentIp, StringComparison.OrdinalIgnoreCase))
-                    .Take(5)
-                    .ToList();
-
-                if (candidates.Count == 0)
+                if (!string.Equals(state.CurrentIp, expectedIp, StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine("快速切换：种子库没有其他可用 IP，等下一轮全量优选");
+                    Console.WriteLine($"快速切换取消：当前 IP 已变更为 {state.CurrentIp}（原目标 {expectedIp}）");
                     return;
                 }
-
-                var httpPing = new Httping();
-                var measured = new List<(IPAddress Ip, double Ms)>();
-                foreach (var ip in candidates)
-                {
-                    var samples = await httpPing.ColdProbeAsync(ip, 1, TimeSpan.Zero);
-                    if (samples.Count > 0)
-                    {
-                        measured.Add((ip, samples[0]));
-                    }
-                }
-
-                if (measured.Count == 0)
-                {
-                    Console.WriteLine("快速切换：种子库 IP 全部不可用，等下一轮全量优选");
-                    return;
-                }
-
-                measured.Sort((a, b) => a.Ms.CompareTo(b.Ms));
-                var best = measured[0];
-                Console.WriteLine($"快速切换选择：{best.Ip}（首字节 {best.Ms:0}ms，候选 {measured.Count} 个）");
 
                 var dnsUpdateProviders = await GetDnsUpdateProviders();
                 var updated = false;
@@ -837,9 +888,11 @@ namespace CloudflareFastCDN
                     return;
                 }
 
-                state.MarkSwitched(best.Ip.ToString(), 0, best.Ms, best.Ms);
-                state.Save();
-                Console.WriteLine($"快速切换完成（原因：{reason}）：{currentIp} → {best.Ip}");
+                var warmDelayMs = best.Record.DelayMs;
+                state.MarkSwitched(best.Ip.ToString(), 0, warmDelayMs, best.Ms);
+                DashboardState.UpdateRank1AssignedIp(best.Ip.ToString(), warmDelayMs, best.Ms);
+                DashboardState.RecordHealthEvent("快速切换", expectedIp, best.Ip.ToString(), best.Ms, triggerSlowMs > 0 ? triggerSlowMs : null, $"{reason}：{expectedIp} → {best.Ip}");
+                Console.WriteLine($"快速切换完成（原因：{reason}）：{expectedIp} → {best.Ip}");
             }
             finally
             {
@@ -877,48 +930,61 @@ namespace CloudflareFastCDN
 
             var dnsUpdateProviders = await GetDnsUpdateProviders();
             var assignedIpsByRank = new Dictionary<int, PingData>();
-            foreach (var provider in dnsUpdateProviders)
+            var seedEntry = seedPool.GetEntries().FirstOrDefault(e => string.Equals(e.Ip, best.IP.ToString(), StringComparison.OrdinalIgnoreCase));
+            var warmDelayMs = seedEntry?.DelayMs > 0 ? seedEntry.DelayMs : best.Delay.TotalMilliseconds;
+
+            await SwitchLock.WaitAsync();
+            try
             {
-                foreach (var domain in provider.GetDomains(0))
+                var switchState = SwitchState.Load();
+                var oldIp = switchState.CurrentIp;
+
+                foreach (var provider in dnsUpdateProviders)
                 {
-                    try
+                    foreach (var domain in provider.GetDomains(0))
                     {
-                        var updated = AppConfig.DryRun
-                            ? LogDryRunUpdate(provider.ProviderName, domain, best.IP.ToString())
-                            : await provider.Manager.AddOrUpdateARecord(domain, best.IP.ToString());
-                        if (updated)
+                        try
                         {
-                            assignedIpsByRank.TryAdd(0, best);
-                            if (!AppConfig.DryRun)
+                            var updated = AppConfig.DryRun
+                                ? LogDryRunUpdate(provider.ProviderName, domain, best.IP.ToString())
+                                : await provider.Manager.AddOrUpdateARecord(domain, best.IP.ToString());
+                            if (updated)
                             {
-                                Console.WriteLine($"灾备更新[{provider.ProviderName}] {domain} → {best.IP}");
-                                DnsPropagationMonitor.NotifyUpdated(provider.ProviderName, domain, best.IP.ToString());
+                                assignedIpsByRank.TryAdd(0, best);
+                                if (!AppConfig.DryRun)
+                                {
+                                    Console.WriteLine($"灾备更新[{provider.ProviderName}] {domain} → {best.IP}");
+                                    DnsPropagationMonitor.NotifyUpdated(provider.ProviderName, domain, best.IP.ToString());
+                                }
                             }
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"灾备更新失败 {domain}：{ex.Message}");
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"灾备更新失败 {domain}：{ex.Message}");
+                        }
                     }
                 }
-            }
 
-            if (assignedIpsByRank.Count == 0)
+                if (assignedIpsByRank.Count == 0)
+                {
+                    Console.WriteLine("灾备更新 DNS 全部失败，退回全量优选");
+                    return null;
+                }
+
+                // 灾备只做了 TCP 快筛，没有 HTTP 评分，所以评分记 0：
+                // 下一轮全量优选会把这个 IP 强制拉进候选池重测，届时基准自动补上。
+                switchState.MarkSwitched(best.IP.ToString(), 0, warmDelayMs);
+                DashboardState.UpdateRank1AssignedIp(best.IP.ToString(), warmDelayMs, 0);
+                DashboardState.RecordHealthEvent("灾备切换", oldIp, best.IP.ToString(), best.Delay.TotalMilliseconds, null, $"补充检查连续失败，灾备切换至 {best.IP}");
+            }
+            finally
             {
-                Console.WriteLine("灾备更新 DNS 全部失败，退回全量优选");
-                return null;
+                SwitchLock.Release();
             }
-
-            var switchState = SwitchState.Load();
-            // 灾备只做了 TCP 快筛，没有 HTTP 评分，所以评分记 0：
-            // 下一轮全量优选会把这个 IP 强制拉进候选池重测，届时基准自动补上。
-            // 评分 <= 0 时 Evaluate 会跳过「显著更优」分支，只按排名兜底，不会误判。
-            switchState.MarkSwitched(best.IP.ToString(), 0, best.Delay.TotalMilliseconds);
-            switchState.Save();
 
             var assignedIps = assignedIpsByRank
                 .OrderBy(item => item.Key)
-                .Select(item => new AssignedIp(item.Value.IP, item.Value.Delay, item.Key + 1))
+                .Select(item => new AssignedIp(item.Value.IP, TimeSpan.FromMilliseconds(warmDelayMs), item.Key + 1))
                 .ToList();
             Console.WriteLine($"灾备完成：{assignedIps[0].IP}");
             return new SelectionResult(assignedIps);
@@ -932,7 +998,7 @@ namespace CloudflareFastCDN
             var httpPing = new Httping();
             for (int attempt = 1; attempt <= SupplementalHttpCheckCount; attempt++)
             {
-                var probe = await httpPing.PingWithOutcome(selectedIp, HttpProbeCount, FinalProbeMinInterval, FinalProbeMaxInterval);
+                var probe = await httpPing.PingWithOutcome(selectedIp, HttpProbeCount, FinalProbeMinInterval, FinalProbeMaxInterval, pauseOnBackoff: true, minRequiredSuccess: HttpMinSuccessCount);
                 var stats = ProbeScore.Compute(probe);
                 var passed = !probe.SkipNode && probe.Success >= HttpMinSuccessCount && stats.Valid;
 
@@ -942,15 +1008,18 @@ namespace CloudflareFastCDN
                 {
                     Console.WriteLine($"补充HTTP检查 [{attempt}/{SupplementalHttpCheckCount}] 通过 {probe.Success}/{HttpProbeCount} 冷启动 {stats.ColdMs:0.00}ms 稳态 {stats.WarmMs:0.00}ms → 评分 {stats.Score:0.00}");
 
-                    // 刷新切换基准：与选优同一口径，分数永远可比
+                    // 刷新切换基准：单次慢波动不抬高冷启动基准，避免污染健康监测阈值
                     var switchState = SwitchState.Load();
                     if (string.Equals(switchState.CurrentIp, selectedIp.ToString(), StringComparison.OrdinalIgnoreCase))
                     {
-                        switchState.UpdateBaseline(stats.Score, stats.WarmMs, stats.ColdMs);
+                        switchState.UpdateBaseline(stats.Score, stats.WarmMs, stats.ColdMs, allowRaiseColdBaseline: false);
                     }
 
                     assignedIp.BaselineDelay = TimeSpan.FromMilliseconds(stats.WarmMs);
-                    assignedIp.ColdMs = stats.ColdMs;
+                    if (stats.ColdMs > 0 && (assignedIp.ColdMs <= 0 || stats.ColdMs < assignedIp.ColdMs))
+                    {
+                        assignedIp.ColdMs = stats.ColdMs;
+                    }
                     return true;
                 }
 
@@ -958,13 +1027,6 @@ namespace CloudflareFastCDN
             }
 
             return false;
-        }
-
-        private static int CalculateSecondRoundCandidateCount(int sampledIpCount)
-        {
-            return sampledIpCount <= 0
-                ? 0
-                : (int)Math.Ceiling(sampledIpCount * SecondRoundCandidateRatio);
         }
 
         private static bool IsAssignedDelayInvalid(TimeSpan baselineDelay, TimeSpan currentDelay)
@@ -1016,20 +1078,21 @@ namespace CloudflareFastCDN
             Console.WriteLine($"开始全量优选，触发原因：{trigger}");
 
             var selection = await RunFullSelection(dnsUpdateProviders);
-            DashboardState.CompleteRun(selection.AssignedIps.Select(item => (item.Rank, item.IP.ToString(), item.BaselineDelay.TotalMilliseconds, item.ColdMs)));
+            DashboardState.CompleteRun(
+                selection.AssignedIps.Select(item => (item.Rank, item.IP.ToString(), item.BaselineDelay.TotalMilliseconds, item.ColdMs)),
+                selection.HadPassedCandidates);
             return selection;
         }
 
         /// <summary>
-        /// 并发粗筛：快速淘汰明显差的候选，只把有希望的送进串行精测。
-        /// 3 次探测（1 冷 + 2 热）、2 秒间隔、6 路并发，目的不是精确评分，
-        /// 而是「别让一个慢 IP 占着串行队列空耗 35 秒」。最终排名仍由串行精测决定。
+        /// 并发粗筛：快速淘汰明显差或冷启动明显慢的候选，只把有希望的送进串行精测。
+        /// 2 次探测（1 冷 + 1 热）、2 秒间隔、6 路并发，既保留冷启动信号，又省掉不必要的精测浪费。
         /// </summary>
-        private static async Task<List<(IPAddress Ip, double Score)>> CoarseScreenAsync(
+        private static async Task<List<(IPAddress Ip, double WarmScore, double ColdMs)>> CoarseScreenAsync(
             IReadOnlyList<IPAddress> candidates,
             Httping httpPing)
         {
-            var passed = new List<(IPAddress Ip, double Score)>();
+            var passed = new List<(IPAddress Ip, double WarmScore, double ColdMs)>();
             var gate = new SemaphoreSlim(Math.Max(1, CoarseScreenConcurrency));
             var done = 0;
             var total = candidates.Count;
@@ -1045,14 +1108,15 @@ namespace CloudflareFastCDN
                         CoarseScreenProbeCount,
                         CoarseScreenProbeInterval,
                         CoarseScreenProbeInterval,
-                        pauseOnBackoff: false);
+                        pauseOnBackoff: false,
+                        minRequiredSuccess: CoarseScreenMinSuccess);
                     var stats = ProbeScore.Compute(probe);
 
                     if (!probe.SkipNode && probe.Success >= CoarseScreenMinSuccess && stats.Valid)
                     {
                         lock (passed)
                         {
-                            passed.Add((ip, stats.Score));
+                            passed.Add((ip, stats.Score, stats.ColdMs));
                         }
                     }
 
@@ -1066,7 +1130,27 @@ namespace CloudflareFastCDN
             }).ToArray();
 
             await Task.WhenAll(tasks);
-            return passed.OrderBy(item => item.Score).ToList();
+            return RankCoarseResults(passed, AppConfig.ColdMedianThresholdMs);
+        }
+
+        /// <summary>
+        /// 粗筛排序：优先保留冷启动在容忍区间（≤ 门槛 × 1.4）内的候选，
+        /// 结合稳态评分与冷启动超阈惩罚排序；不足名额时再用冷启动较快者补齐。
+        /// </summary>
+        internal static List<(IPAddress Ip, double WarmScore, double ColdMs)> RankCoarseResults(
+            IReadOnlyList<(IPAddress Ip, double WarmScore, double ColdMs)> passed,
+            double coldThresholdMs)
+        {
+            var threshold = coldThresholdMs > 0 ? coldThresholdMs : 700;
+            var coldSoftLimit = threshold * 1.4;
+            var tier1 = passed
+                .Where(item => item.ColdMs > 0 && item.ColdMs <= coldSoftLimit)
+                .OrderBy(item => item.WarmScore + Math.Max(0, item.ColdMs - threshold) * 0.35);
+            var tier2 = passed
+                .Where(item => item.ColdMs <= 0 || item.ColdMs > coldSoftLimit)
+                .OrderBy(item => item.ColdMs > 0 ? item.ColdMs : double.MaxValue)
+                .ThenBy(item => item.WarmScore);
+            return tier1.Concat(tier2).ToList();
         }
 
         private static async Task<SelectionResult> RunFullSelection(IReadOnlyList<DnsUpdateProvider> dnsUpdateProviders)
@@ -1173,12 +1257,14 @@ namespace CloudflareFastCDN
             Console.WriteLine($"HTTP 粗筛候选：{coarseCandidates.Count} 个（TCP 延迟最低，{CoarseScreenConcurrency} 路并发）");
             DashboardState.SetSelectionDetail($"HTTP粗筛（{coarseCandidates.Count}个IP，{CoarseScreenConcurrency}路并发）");
 
-            // 4. 并发粗筛：只留少数有希望的进串行精测
+            // 4. 并发粗筛：只留少数冷稳兼优的进串行精测
             var httpPing = new Httping();
             var coarseStarted = DateTimeOffset.Now;
             var coarsePassed = await CoarseScreenAsync(coarseCandidates, httpPing);
             var coarseSeconds = (DateTimeOffset.Now - coarseStarted).TotalSeconds;
-            Console.WriteLine($"HTTP 粗筛：{coarsePassed.Count}/{coarseCandidates.Count} 通过，耗时 {coarseSeconds:0} 秒");
+            var coldSoftLimit = AppConfig.ColdMedianThresholdMs * 1.4;
+            var coarseColdOkCount = coarsePassed.Count(item => item.ColdMs > 0 && item.ColdMs <= coldSoftLimit);
+            Console.WriteLine($"HTTP 粗筛：{coarsePassed.Count}/{coarseCandidates.Count} 通过（冷启动 ≤ {coldSoftLimit:0}ms 共 {coarseColdOkCount} 个），耗时 {coarseSeconds:0} 秒");
 
             List<IPAddress> refineIps;
             if (coarsePassed.Count > 0)
@@ -1192,8 +1278,8 @@ namespace CloudflareFastCDN
                 Console.WriteLine($"粗筛无候选通过，回退到 TCP 顺序前 {refineIps.Count} 个");
             }
 
-            // 5. 精测候选 = 种子库最优的几个 + 粗筛优胜 + 当前 IP（保证当前 IP 每轮都被测，不会脱管）
-            var seedRefineIps = seedIps.Take(SeedRefineCount).ToList();
+            // 5. 精测候选 = 种子库（Top3 + 1 个最久未测轮换）+ 粗筛优胜 + 当前 IP（保证当前 IP 每轮都被测，不会脱管）
+            var seedRefineIps = seedPool.SelectForRefine(SeedRefineCount);
             var candidates = seedRefineIps.Concat(refineIps).Distinct().ToList();
             if (IPAddress.TryParse(switchState.CurrentIp, out var currentCandidateIp) && !candidates.Contains(currentCandidateIp))
             {
@@ -1210,7 +1296,7 @@ namespace CloudflareFastCDN
             }, $"HTTP 精测（{candidates.Count}个IP）");
 
             // 6. 串行精测
-            var scored = new List<(IPAddress Ip, double Score, TimeSpan Delay, double ColdMs)>();
+            var scored = new List<(IPAddress Ip, double Score, TimeSpan Delay, double ColdMs, double? Mbps)>();
             var failedCandidates = new List<IPAddress>();
             var seedSet = new HashSet<IPAddress>(seedIps);
             int index = 0;
@@ -1218,55 +1304,74 @@ namespace CloudflareFastCDN
             {
                 index++;
                 DashboardState.SetSelectionDetail($"HTTP验证 {index}/{candidates.Count} {ip}");
-                var probe = await httpPing.PingWithOutcome(ip, HttpProbeCount, FinalProbeMinInterval, FinalProbeMaxInterval);
+                var probe = await httpPing.PingWithOutcome(ip, HttpProbeCount, FinalProbeMinInterval, FinalProbeMaxInterval, pauseOnBackoff: true, minRequiredSuccess: HttpMinSuccessCount);
                 var stats = ProbeScore.Compute(probe);
 
-                var passed = !probe.SkipNode && probe.Success >= HttpMinSuccessCount && stats.Valid;
-                string? failReason = passed ? null : FormatError(probe.Error);
-                var coldMedian = 0d;
+                var httpPassed = !probe.SkipNode && probe.Success >= HttpMinSuccessCount && stats.Valid;
+                var passed = httpPassed;
+                var coldFailed = false;
+                string? failReason = httpPassed ? null : FormatError(probe.Error);
+                var coldMedian = stats.ColdMs;
                 var coldCv = 0d;
 
-                if (passed)
+                if (httpPassed)
                 {
-                    // 冷启动稳定性检测：HTTP 探测过了才值得再花这点时间，防住「稳态快、新连接抽风」
-                    var coldSamples = await httpPing.ColdProbeAsync(ip, ColdProbeCount, ColdProbeInterval);
+                    // 冷启动稳定性检测：复用主探测第 1 次全新连接样本，再补测至 3 个样本
+                    var coldSamples = new List<double>(ColdProbeCount);
+                    if (probe.ColdSucceeded && probe.ColdMs > 0)
+                    {
+                        coldSamples.Add(probe.ColdMs);
+                    }
+
+                    var extraColdCount = Math.Max(0, ColdProbeCount - coldSamples.Count);
+                    var minExtraRequired = Math.Max(0, 2 - coldSamples.Count);
+                    if (extraColdCount > 0)
+                    {
+                        var extraCold = await httpPing.ColdProbeAsync(ip, extraColdCount, ColdProbeInterval, minExtraRequired);
+                        coldSamples.AddRange(extraCold);
+                    }
+
                     (coldMedian, coldCv) = ProbeScore.Analyze(coldSamples);
 
                     if (coldSamples.Count < 2)
                     {
                         passed = false;
+                        coldFailed = true;
                         failReason = $"冷启动有效样本不足（{coldSamples.Count}/{ColdProbeCount}）";
                     }
                     else if (coldMedian > AppConfig.ColdMedianThresholdMs || coldCv > ColdCvThreshold)
                     {
                         passed = false;
+                        coldFailed = true;
                         failReason = $"冷启动不稳（中位 {coldMedian:0}ms，cv {coldCv:0.00}）";
                     }
                 }
 
                 if (passed)
                 {
-                    scored.Add((ip, stats.Score, TimeSpan.FromMilliseconds(stats.WarmMs), stats.ColdMs));
+                    scored.Add((ip, stats.Score, TimeSpan.FromMilliseconds(stats.WarmMs), coldMedian, null));
                     Console.WriteLine(
                         $"最终结果 [{index}] {ip} 成功 {probe.Success}/{HttpProbeCount} " +
                         $"冷启动 {stats.ColdMs:0.00}ms 稳态 {stats.WarmMs:0.00}ms → 评分 {stats.Score:0.00}" +
                         $"（稳态cv {stats.CvWarm:0.00}，丢包 {stats.LossRate:P0}；" +
                         $"冷启动3测 中位 {coldMedian:0}ms cv {coldCv:0.00}）");
                 }
-                else if (probe.Success >= HttpMinSuccessCount && stats.Valid)
+                else if (coldFailed)
                 {
-                    // HTTP 本身没问题，是冷启动关被刷下来。种子库里也一并剔除，
-                    // 否则下一轮还会被当种子带进精测，白占一个位置。
                     failedCandidates.Add(ip);
                     if (seedSet.Contains(ip))
                     {
-                        seedPool.Remove(ip);
+                        seedPool.RecordFailure(ip, isHardFailure: false, reason: failReason);
                     }
                     Console.WriteLine($"最终结果 [{index}] {ip} HTTP 通过，但{failReason} → 淘汰");
                 }
                 else
                 {
                     failedCandidates.Add(ip);
+                    if (seedSet.Contains(ip))
+                    {
+                        seedPool.RecordFailure(ip, isHardFailure: true, reason: failReason);
+                    }
                     Console.WriteLine($"最终结果 [{index}] {ip} 成功 {probe.Success}/{HttpProbeCount} 未通过：{failReason}");
                 }
 
@@ -1293,16 +1398,74 @@ namespace CloudflareFastCDN
                 }
             }
 
-            // 6. 排序
-            //    HTTP 验证失败的网段也记一笔差评（比 TCP 粗测更硬的证据）
+            // 6. 排序 & 网段差评回拉
             foreach (var ip in failedCandidates)
             {
-                subnetTable.RecordSample(ip, TcpWorstScore);
+                subnetTable.RecordHttpFailure(ip);
             }
             scored.Sort((a, b) => a.Score.CompareTo(b.Score));
+
+            if (AppConfig.BandwidthPriority && scored.Count > 0)
+            {
+                var testLimit = Math.Min(scored.Count, BandwidthSpeedTestTopN);
+                Console.WriteLine($"带宽优先已开启：对精测前 {testLimit} 名执行下载测速");
+                for (int i = 0; i < testLimit; i++)
+                {
+                    var item = scored[i];
+                    DashboardState.SetSelectionDetail($"下载测速 {i + 1}/{testLimit} {item.Ip}");
+                    var sp = await httpPing.SpeedTest(item.Ip);
+                    if (sp.missing)
+                    {
+                        Console.WriteLine("目标站未部署 /speedtest，自动回退延迟优先");
+                        break;
+                    }
+
+                    if (sp.success && sp.mbps > 0)
+                    {
+                        var mbpsRounded = Math.Round(sp.mbps, 2);
+                        scored[i] = (item.Ip, item.Score, item.Delay, item.ColdMs, mbpsRounded);
+                        var targetIpStr = item.Ip.ToString();
+                        DashboardState.UpdateRun(run =>
+                        {
+                            var cand = run.Candidates.FirstOrDefault(c => c.Ip == targetIpStr);
+                            if (cand != null)
+                            {
+                                cand.Mbps = mbpsRounded;
+                            }
+                        });
+                        Console.WriteLine($"下载测速 {item.Ip}：{mbpsRounded:0.00} Mbps（{sp.bytesRead / 1024.0:0} KB，{sp.duration.TotalSeconds:0.00}s）");
+                    }
+                    else
+                    {
+                        Console.WriteLine($"下载测速 {item.Ip} 失败：{FormatError(sp.error)}");
+                    }
+                }
+
+                if (scored.Any(item => item.Mbps is > 0))
+                {
+                    scored.Sort((a, b) =>
+                    {
+                        var cmp = (b.Mbps ?? 0).CompareTo(a.Mbps ?? 0);
+                        return cmp != 0 ? cmp : a.Score.CompareTo(b.Score);
+                    });
+                }
+            }
+
             if (scored.Count == 0)
             {
+                seedPool.Save();
+                DashboardState.SetSeedPoolInfo(seedPool.GetEntries().Select(r => (r.Ip, r.Score, r.DelayMs, r.LastSeen)));
                 subnetTable.Save();
+                DashboardState.SetSubnetSummary(subnetTable.GetSnapshot());
+
+                var liveState = SwitchState.Load();
+                if (IPAddress.TryParse(liveState.CurrentIp, out var keepIp))
+                {
+                    Console.WriteLine($"没有 IP 通过验证，保留当前在用 IP {keepIp}，按正常周期等待下一轮");
+                    var keep = new AssignedIp(keepIp, TimeSpan.FromMilliseconds(liveState.CurrentDelayMs), 1, liveState.CurrentScore, liveState.CurrentColdMs);
+                    return new SelectionResult(new[] { keep }, HadPassedCandidates: false);
+                }
+
                 Console.WriteLine("没有 IP 通过 HTTP 验证，本轮结束");
                 return SelectionResult.Empty;
             }
@@ -1327,98 +1490,85 @@ namespace CloudflareFastCDN
                 subnetTable.RecordHit(item.Ip, item.Score * SubnetHitScoreScale);
             }
             subnetTable.Save();
+            DashboardState.SetSubnetSummary(subnetTable.GetSnapshot());
             Console.WriteLine($"网段分数表：已记录 {subnetTable.Count}/{subnetTable.TotalSubnets} 个网段（本轮失败 {failedCandidates.Count} 个）");
 
-            // 9. 切换判定
-            // 计算当前 IP 在本轮评分里的排名（1-based；0 表示本轮测试失败）
-            var currentRank = 0;
-            if (IPAddress.TryParse(switchState.CurrentIp, out var rankedCurrentIp))
-            {
-                var rankedIndex = scored.FindIndex(item => item.Ip.Equals(rankedCurrentIp));
-                if (rankedIndex >= 0)
-                {
-                    currentRank = rankedIndex + 1;
-                }
-            }
-
-            var (shouldSwitch, reason) = switchState.Evaluate(top.Ip.ToString(), top.Score, currentRank, scored.Count);
-            Console.WriteLine($"切换判定：{reason}");
-            if (!shouldSwitch)
-            {
-                Console.WriteLine("保持当前 IP 不变");
-                // 返回当前 IP，避免外层误判「无可用IP」而立即重跑
-                if (IPAddress.TryParse(switchState.CurrentIp, out var keepIp))
-                {
-                    var currentInScored = scored.FirstOrDefault(item => item.Ip.Equals(keepIp));
-                    var measured = currentInScored.Ip != null;
-
-                    var keepDelayMs = measured ? currentInScored.Delay.TotalMilliseconds : switchState.CurrentDelayMs;
-                    var keepColdMs = measured ? currentInScored.ColdMs : switchState.CurrentColdMs;
-                    var keepScore = measured ? currentInScored.Score : switchState.CurrentScore;
-
-                    // 用本轮实测值刷新基准，保证下一轮比较仍是同一口径（否则会一直用上任时的旧分）
-                    if (measured)
-                    {
-                        switchState.UpdateBaseline(keepScore, keepDelayMs, keepColdMs);
-                    }
-
-                    var keep = new AssignedIp(keepIp, TimeSpan.FromMilliseconds(keepDelayMs), 1, keepScore, keepColdMs);
-                    return new SelectionResult(new[] { keep });
-                }
-                return SelectionResult.Empty;
-            }
-
-            // 10. 更新 DNS（与后台健康监测互斥，避免两边同时改 DNS）
+            // 9 & 10. 切换判定与 DNS 更新在同一把 SwitchLock 内完成，防止精测期间后台快切导致状态漂移
             var assignedIpsByRank = new Dictionary<int, AssignedIp>();
             await SwitchLock.WaitAsync();
             try
             {
-                foreach (var provider in dnsUpdateProviders)
+                switchState = SwitchState.Load();
+
+                var currentRank = 0;
+                var currentWasTested = false;
+                if (IPAddress.TryParse(switchState.CurrentIp, out var rankedCurrentIp))
                 {
-                    foreach (var domain in provider.GetDomains(0))
+                    currentWasTested = candidates.Any(c => c.Equals(rankedCurrentIp));
+                    var rankedIndex = scored.FindIndex(item => item.Ip.Equals(rankedCurrentIp));
+                    if (rankedIndex >= 0)
                     {
-                        var updated = false;
-                        try
-                        {
-                            if (AppConfig.DryRun)
-                            {
-                                updated = LogDryRunUpdate(provider.ProviderName, domain, top.Ip.ToString());
-                            }
-                            else
-                            {
-                                Console.WriteLine($"开始更新[{provider.ProviderName}]域名 {domain} → {top.Ip}");
-                                updated = await provider.Manager.AddOrUpdateARecord(domain, top.Ip.ToString());
-                            }
-
-                            if (updated)
-                            {
-                                assignedIpsByRank.TryAdd(0, new AssignedIp(top.Ip, top.Delay, 1, top.Score, top.ColdMs));
-                                if (!AppConfig.DryRun)
-                                {
-                                    Console.WriteLine($"已完成更新[{provider.ProviderName}]域名 {domain}");
-                                    DnsPropagationMonitor.NotifyUpdated(provider.ProviderName, domain, top.Ip.ToString());
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine(ex.ToString());
-                        }
-
-                        DashboardState.UpdateRun(run => run.DnsUpdates.Add(new DnsUpdateResult
-                        {
-                            Provider = provider.ProviderName,
-                            Domain = domain,
-                            Rank = 1,
-                            Ip = top.Ip.ToString(),
-                            Success = updated
-                        }));
+                        currentRank = rankedIndex + 1;
                     }
                 }
 
-                if (assignedIpsByRank.Count > 0)
+                bool shouldSwitch;
+                string reason;
+                if (!string.IsNullOrEmpty(switchState.CurrentIp) && !currentWasTested && currentRank == 0)
                 {
-                    switchState.MarkSwitched(top.Ip.ToString(), top.Score, top.Delay.TotalMilliseconds, top.ColdMs);
+                    shouldSwitch = false;
+                    reason = $"当前 IP {switchState.CurrentIp} 为本轮途中快速切换上线，未在本轮精测中失败，保持不变";
+                }
+                else
+                {
+                    (shouldSwitch, reason) = switchState.Evaluate(top.Ip.ToString(), top.Score, currentRank, scored.Count);
+                }
+
+                Console.WriteLine($"切换判定：{reason}");
+                if (!shouldSwitch)
+                {
+                    Console.WriteLine("保持当前 IP 不变");
+                    if (IPAddress.TryParse(switchState.CurrentIp, out var keepIp))
+                    {
+                        var currentInScored = scored.FirstOrDefault(item => item.Ip.Equals(keepIp));
+                        var measured = currentInScored.Ip != null;
+
+                        var keepDelayMs = measured ? currentInScored.Delay.TotalMilliseconds : switchState.CurrentDelayMs;
+                        var keepColdMs = measured ? currentInScored.ColdMs : switchState.CurrentColdMs;
+                        var keepScore = measured ? currentInScored.Score : switchState.CurrentScore;
+
+                        // 用本轮实测值刷新基准，保证下一轮比较仍是同一口径
+                        if (measured)
+                        {
+                            switchState.UpdateBaseline(keepScore, keepDelayMs, keepColdMs, allowRaiseColdBaseline: true);
+                        }
+
+                        assignedIpsByRank[0] = new AssignedIp(keepIp, TimeSpan.FromMilliseconds(keepDelayMs), 1, keepScore, keepColdMs);
+                    }
+                }
+                else
+                {
+                    var rank1Success = await UpdateRankDnsRecordsAsync(dnsUpdateProviders, rank: 0, top);
+                    if (rank1Success)
+                    {
+                        assignedIpsByRank[0] = new AssignedIp(top.Ip, top.Delay, 1, top.Score, top.ColdMs);
+                        switchState.MarkSwitched(top.Ip.ToString(), top.Score, top.Delay.TotalMilliseconds, top.ColdMs);
+                    }
+                }
+
+                // 若配置了 DOMAINS2 / DOMAINS3，按本轮第 2/3 名同步更新（候选不足时回退末位可用 IP）
+                for (int rank = 1; rank < 3; rank++)
+                {
+                    if (!dnsUpdateProviders.Any(p => p.GetDomains(rank).Length > 0))
+                    {
+                        continue;
+                    }
+
+                    var target = scored[Math.Min(rank, scored.Count - 1)];
+                    if (await UpdateRankDnsRecordsAsync(dnsUpdateProviders, rank, target))
+                    {
+                        assignedIpsByRank[rank] = new AssignedIp(target.Ip, target.Delay, rank + 1, target.Score, target.ColdMs);
+                    }
                 }
             }
             finally
@@ -1434,20 +1584,72 @@ namespace CloudflareFastCDN
             if (assignedIps.Count > 0)
             {
                 Console.WriteLine($"本轮实际分配IP：{string.Join(", ", assignedIps.Select(item => $"Top{item.Rank} {item.IP}(冷启动{item.ColdMs:0.00}ms 稳态{item.BaselineDelay.TotalMilliseconds:0.00}ms 评分{item.Score:0.00})"))}");
-            }
-            else
-            {
-                Console.WriteLine("本轮没有记录到成功分配的IP");
+                return new SelectionResult(assignedIps);
             }
 
-            if (assignedIps.Count == 0 && IPAddress.TryParse(switchState.CurrentIp, out var fallbackIp))
+            Console.WriteLine("本轮没有记录到成功分配的IP");
+            if (IPAddress.TryParse(switchState.CurrentIp, out var fallbackIp))
             {
                 Console.WriteLine("DNS 更新未成功，保持当前记录");
-                var fallback = new AssignedIp(fallbackIp, TimeSpan.FromMilliseconds(switchState.CurrentDelayMs), 1);
+                var fallback = new AssignedIp(fallbackIp, TimeSpan.FromMilliseconds(switchState.CurrentDelayMs), 1, switchState.CurrentScore, switchState.CurrentColdMs);
                 return new SelectionResult(new[] { fallback });
             }
 
-            return new SelectionResult(assignedIps);
+            return SelectionResult.Empty;
+        }
+
+        private static async Task<bool> UpdateRankDnsRecordsAsync(
+            IReadOnlyList<DnsUpdateProvider> dnsUpdateProviders,
+            int rank,
+            (IPAddress Ip, double Score, TimeSpan Delay, double ColdMs, double? Mbps) target)
+        {
+            var anyUpdated = false;
+            var ipStr = target.Ip.ToString();
+
+            foreach (var provider in dnsUpdateProviders)
+            {
+                foreach (var domain in provider.GetDomains(rank))
+                {
+                    var updated = false;
+                    try
+                    {
+                        if (AppConfig.DryRun)
+                        {
+                            updated = LogDryRunUpdate(provider.ProviderName, domain, ipStr);
+                        }
+                        else
+                        {
+                            Console.WriteLine($"开始更新[{provider.ProviderName}]Top{rank + 1}域名 {domain} → {ipStr}");
+                            updated = await provider.Manager.AddOrUpdateARecord(domain, ipStr);
+                        }
+
+                        if (updated)
+                        {
+                            anyUpdated = true;
+                            if (!AppConfig.DryRun)
+                            {
+                                Console.WriteLine($"已完成更新[{provider.ProviderName}]域名 {domain}");
+                                DnsPropagationMonitor.NotifyUpdated(provider.ProviderName, domain, ipStr);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine(ex.ToString());
+                    }
+
+                    DashboardState.UpdateRun(run => run.DnsUpdates.Add(new DnsUpdateResult
+                    {
+                        Provider = provider.ProviderName,
+                        Domain = domain,
+                        Rank = rank + 1,
+                        Ip = ipStr,
+                        Success = updated
+                    }));
+                }
+            }
+
+            return anyUpdated;
         }
 
         private static TimeSpan GetRandomDelay(TimeSpan minDelay, TimeSpan maxDelay)
@@ -1461,9 +1663,9 @@ namespace CloudflareFastCDN
             return TimeSpan.FromMilliseconds(milliseconds);
         }
 
-        private sealed record SelectionResult(IReadOnlyList<AssignedIp> AssignedIps)
+        private sealed record SelectionResult(IReadOnlyList<AssignedIp> AssignedIps, bool HadPassedCandidates = true)
         {
-            public static SelectionResult Empty { get; } = new(Array.Empty<AssignedIp>());
+            public static SelectionResult Empty { get; } = new(Array.Empty<AssignedIp>(), false);
         }
 
         private sealed class AssignedIp
