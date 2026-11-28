@@ -10,6 +10,7 @@ namespace CloudflareFastCDN.Utils
     {
         private const string DefaultProbeUrl = "https://www.visa.cn/";
         private const int DefaultSpeedTestBytes = 4 * 1024 * 1024;
+        internal const int MinValidSpeedTestBytes = 64 * 1024;
         private static readonly TimeSpan BackoffPause = TimeSpan.FromMinutes(5);
         private static readonly string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
@@ -280,7 +281,8 @@ namespace CloudflareFastCDN.Utils
 
         private static async Task<(bool success, bool missing, double mbps, long bytesRead, TimeSpan duration, string error, bool shouldBackoff)> DownloadSpeedTestAsync(HttpClient client, int maxBytes, TimeSpan totalTimeout, TimeSpan idleTimeout)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, GetSpeedTestUri());
+            var speedUri = GetSpeedTestUri();
+            using var request = new HttpRequestMessage(HttpMethod.Get, speedUri);
             using var totalTimeoutCts = new CancellationTokenSource(totalTimeout);
 
             try
@@ -296,6 +298,16 @@ namespace CloudflareFastCDN.Utils
                     var error = $"HTTP {(int)response.StatusCode} {response.StatusCode}";
                     Debug.WriteLine($"Speed test failed, {error}");
                     return (false, false, 0, 0, TimeSpan.Zero, error, ShouldBackoff(response.StatusCode));
+                }
+
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                var path = speedUri.AbsolutePath;
+                var expectsHtml = path == "/" ||
+                    path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase);
+                if (!expectsHtml && string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, true, 0, 0, TimeSpan.Zero, $"响应类型为 text/html，疑似 SPA 回退页或测速文件缺失（{path}）", false);
                 }
 
                 using var stream = await response.Content.ReadAsStreamAsync(totalTimeoutCts.Token);
@@ -326,18 +338,23 @@ namespace CloudflareFastCDN.Utils
                     return (false, false, 0, totalBytesRead, stopwatch.Elapsed, $"No data read, bytes={totalBytesRead}", false);
                 }
 
+                if (totalBytesRead < MinValidSpeedTestBytes)
+                {
+                    return (false, true, 0, totalBytesRead, stopwatch.Elapsed, $"测速载荷过小（{totalBytesRead}B < {MinValidSpeedTestBytes / 1024}KB），疑似文件缺失或异常响应", false);
+                }
+
                 var mbps = totalBytesRead * 8d / stopwatch.Elapsed.TotalSeconds / 1_000_000d;
                 return (true, false, mbps, totalBytesRead, stopwatch.Elapsed, string.Empty, false);
             }
             catch (OperationCanceledException ex) when (totalTimeoutCts.IsCancellationRequested)
             {
                 Debug.WriteLine($"Speed test timed out after {totalTimeout.TotalMilliseconds:0}ms: {ex.Message}");
-                return (false, false, 0, 0, TimeSpan.Zero, $"Timeout after {totalTimeout.TotalMilliseconds:0}ms", true);
+                return (false, false, 0, 0, TimeSpan.Zero, $"Timeout after {totalTimeout.TotalMilliseconds:0}ms", false);
             }
             catch (OperationCanceledException ex)
             {
                 Debug.WriteLine($"Speed test stalled for more than {idleTimeout.TotalMilliseconds:0}ms: {ex.Message}");
-                return (false, false, 0, 0, TimeSpan.Zero, $"Idle timeout after {idleTimeout.TotalMilliseconds:0}ms", true);
+                return (false, false, 0, 0, TimeSpan.Zero, $"Idle timeout after {idleTimeout.TotalMilliseconds:0}ms", false);
             }
             catch (Exception ex)
             {
@@ -382,8 +399,15 @@ namespace CloudflareFastCDN.Utils
                 : new Uri(DefaultProbeUrl);
         }
 
-        private static Uri GetSpeedTestUri()
+        internal static Uri GetSpeedTestUri()
         {
+            if (!string.IsNullOrWhiteSpace(AppConfig.HttpSpeedTestUrl) &&
+                Uri.TryCreate(AppConfig.HttpSpeedTestUrl, UriKind.Absolute, out var customUri) &&
+                (customUri.Scheme == Uri.UriSchemeHttp || customUri.Scheme == Uri.UriSchemeHttps))
+            {
+                return customUri;
+            }
+
             return new Uri(GetProbeUri(), "/speedtest");
         }
     }

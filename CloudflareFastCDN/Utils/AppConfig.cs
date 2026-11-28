@@ -26,12 +26,15 @@ namespace CloudflareFastCDN.Utils
         public static int PingIntervalMs { get; set; } = 150;
         public static bool VerboseTcpLog { get; set; } = false;
         public static string HttpProbeUrl { get; set; } = "https://www.visa.cn/";
+        public static string HttpSpeedTestUrl { get; set; } = string.Empty;
         public static IReadOnlyDictionary<string, string> HttpProbeHeaders { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public static int HttpProbeTimeoutMs { get; set; } = 4000;
         public static int HttpSpeedTestTimeoutMs { get; set; } = 10000;
         public static int HttpSpeedTestIdleTimeoutMs { get; set; } = 3000;
         public static int RunMinutes { get; set; } = 60;
         public static bool BandwidthPriority { get; set; } = false;
+        public static double MinSpeedMbps { get; set; } = 0;
+        public static double TargetSpeedMbps { get; set; } = 10;
         public static bool UpdateIPList { get; set; } = false;
         public static bool EnableSupplementalHttpCheck { get; set; } = false;
         public static bool ForceInitialFullSelection { get; set; } = false;

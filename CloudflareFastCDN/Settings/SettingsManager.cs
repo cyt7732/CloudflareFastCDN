@@ -335,12 +335,15 @@ namespace CloudflareFastCDN.Settings
             AppConfig.VerboseTcpLog = ParseBoolWithDefault(Value("VERBOSE_TCP_LOG"), false);
             var httpProbeUrl = Value("HTTP_PROBE_URL");
             AppConfig.HttpProbeUrl = string.IsNullOrWhiteSpace(httpProbeUrl) ? "https://www.visa.cn/" : httpProbeUrl;
+            AppConfig.HttpSpeedTestUrl = Value("HTTP_SPEEDTEST_URL").Trim();
             AppConfig.HttpProbeHeaders = ParseHeaderList(Value("HTTP_PROBE_HEADERS"), logInvalid: true);
             AppConfig.HttpProbeTimeoutMs = ParsePositiveIntWithDefault(Value("HTTP_PROBE_TIMEOUT_MS"), 4000);
             AppConfig.HttpSpeedTestTimeoutMs = ParsePositiveIntWithDefault(Value("HTTP_SPEEDTEST_TIMEOUT_MS"), 10000);
             AppConfig.HttpSpeedTestIdleTimeoutMs = ParsePositiveIntWithDefault(Value("HTTP_SPEEDTEST_IDLE_TIMEOUT_MS"), 3000);
             AppConfig.RunMinutes = ParseNonNegativeIntWithDefault(Value("RUN_MINUTES"), 60);
             AppConfig.BandwidthPriority = ParseBoolWithDefault(Value("BANDWIDTH_PRIORITY"), false);
+            AppConfig.MinSpeedMbps = ParseNonNegativeIntWithDefault(Value("MIN_SPEED_MBPS"), 0);
+            AppConfig.TargetSpeedMbps = ParsePositiveIntWithDefault(Value("TARGET_SPEED_MBPS"), 10);
             AppConfig.UpdateIPList = ParseBoolWithDefault(Value("UPDATE_IP_LIST"), false);
             AppConfig.EnableSupplementalHttpCheck = ParseBoolWithDefault(Value("ENABLE_SUPPLEMENTAL_HTTP_CHECK"), false);
             AppConfig.ForceInitialFullSelection = ParseBoolWithDefault(Value("FORCE_INITIAL_FULL_SELECTION"), false);

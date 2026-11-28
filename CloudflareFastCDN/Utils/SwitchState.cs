@@ -119,7 +119,7 @@ namespace CloudflareFastCDN.Utils
         /// <param name="candidateScore">候选评分（ProbeScore 口径）</param>
         /// <param name="currentRank">当前 IP 在本轮评分中的排名（1-based；0 表示本轮测试失败/不在列表里）</param>
         /// <param name="candidateCount">本轮参与评分的候选总数</param>
-        public (bool ShouldSwitch, string Reason) Evaluate(string candidateIp, double candidateScore, int currentRank, int candidateCount)
+        public (bool ShouldSwitch, string Reason) Evaluate(string candidateIp, double candidateScore, int currentRank, int candidateCount, double? currentRoundScore = null)
         {
             if (string.IsNullOrEmpty(CurrentIp))
             {
@@ -143,13 +143,14 @@ namespace CloudflareFastCDN.Utils
                 return (true, $"当前 IP 排名第 {currentRank}/{candidateCount}（后 1/3），切换到第 1 名");
             }
 
-            if (CurrentScore > 0 && candidateScore > 0 && candidateScore < CurrentScore * SwitchThresholdRatio)
+            var baselineScore = currentRoundScore is > 0 ? currentRoundScore.Value : CurrentScore;
+            if (baselineScore > 0 && candidateScore > 0 && candidateScore < baselineScore * SwitchThresholdRatio)
             {
                 var improve = (1 - SwitchThresholdRatio) * 100;
-                return (true, $"第 1 名显著更优（当前 {CurrentScore:0.00} → 候选 {candidateScore:0.00}，降幅超 {improve:0}%）");
+                return (true, $"第 1 名显著更优（当前 {baselineScore:0.00} → 候选 {candidateScore:0.00}，降幅超 {improve:0}%）");
             }
 
-            return (false, $"当前 IP 排名第 {currentRank}/{candidateCount}，第 1 名提升不足 {(1 - SwitchThresholdRatio) * 100:0}%（当前 {CurrentScore:0.00}，候选 {candidateScore:0.00}）");
+            return (false, $"当前 IP 排名第 {currentRank}/{candidateCount}，第 1 名提升不足 {(1 - SwitchThresholdRatio) * 100:0}%（当前 {baselineScore:0.00}，候选 {candidateScore:0.00}）");
         }
 
         public void MarkSwitched(string ip, double score, double delayMs = 0, double coldMs = 0)

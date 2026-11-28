@@ -39,7 +39,9 @@ namespace CloudflareFastCDN
         private const int SeedRefineCount = 4;               // 种子库每轮精测数量（不再全测 10 个）
         private const int CoarseScreenFallbackCount = 8;     // 粗筛全军覆没时回退 TCP 前 N 个
         private static readonly TimeSpan CoarseScreenProbeInterval = TimeSpan.FromSeconds(2);
-        private const int BandwidthSpeedTestTopN = 5;        // 开启带宽优先时最多对精测前 N 名测速
+        private const int SpeedTestTargetPassedCount = 5;     // 下载测速目标通过名额（正常最多测前 5 名）
+        private const int SpeedTestMaxAttempts = 8;         // 若前列被最低带宽门槛淘汰，最多顺延测到第 N 名
+        internal const double SpeedPenaltyMaxWeight = 0.35; // 低于舒适带宽参考值时的最大轻度罚分比例 (+35%)
 
         // ── 冷启动稳定性门槛 ──────────────────────────────────────────
         // 低频访问每次都是新连接，稳态再快也扛不住「隔几次就给你抽风一个 1.5 秒」。
@@ -1071,10 +1073,20 @@ namespace CloudflareFastCDN
             return TcpMedianScore + (TcpWorstScore - TcpMedianScore) * ((percentile - 0.5) / 0.5);
         }
 
+        private static bool IsSpeedTestEnabled()
+        {
+            return AppConfig.BandwidthPriority ||
+                   AppConfig.MinSpeedMbps > 0 ||
+                   !string.IsNullOrWhiteSpace(AppConfig.HttpSpeedTestUrl);
+        }
+
         private static async Task<SelectionResult> SingleSelect(IReadOnlyList<DnsUpdateProvider> dnsUpdateProviders, string trigger)
         {
             RuntimeControl.ClearPending();
-            DashboardState.BeginRun(trigger, AppConfig.BandwidthPriority ? "带宽优先" : "延迟优先");
+            var runMode = AppConfig.BandwidthPriority
+                ? "带宽优先"
+                : (IsSpeedTestEnabled() ? "延迟+带宽保底" : "延迟优先");
+            DashboardState.BeginRun(trigger, runMode);
             Console.WriteLine($"开始全量优选，触发原因：{trigger}");
 
             var selection = await RunFullSelection(dnsUpdateProviders);
@@ -1405,49 +1417,145 @@ namespace CloudflareFastCDN
             }
             scored.Sort((a, b) => a.Score.CompareTo(b.Score));
 
-            if (AppConfig.BandwidthPriority && scored.Count > 0)
+            if (IsSpeedTestEnabled() && scored.Count > 0)
             {
-                var testLimit = Math.Min(scored.Count, BandwidthSpeedTestTopN);
-                Console.WriteLine($"带宽优先已开启：对精测前 {testLimit} 名执行下载测速");
-                for (int i = 0; i < testLimit; i++)
+                var speedCandidates = scored
+                    .Select(item => new SpeedCandidate(item.Ip, item.Score, item.Delay, item.ColdMs, SpeedTested: false, SpeedOk: false, Mbps: null, SpeedError: null))
+                    .ToList();
+                var speedModeLabel = AppConfig.BandwidthPriority ? "带宽优先" : "延迟+带宽保底";
+                var initialPlanCount = Math.Min(speedCandidates.Count, SpeedTestTargetPassedCount);
+                Console.WriteLine(
+                    $"{speedModeLabel}已开启（{Httping.GetSpeedTestUri()}，最低门槛 {(AppConfig.MinSpeedMbps > 0 ? $"{AppConfig.MinSpeedMbps:0.#} Mbps" : "关闭")}，舒适参考 {AppConfig.TargetSpeedMbps:0.#} Mbps）：" +
+                    $"对精测前 {initialPlanCount} 名执行下载测速");
+
+                var abortedMissing = false;
+                var passedFloorCount = 0;
+
+                async Task<(bool Missing, bool PassedFloor)> ProbeSpeedAtAsync(int idx, int stepNum, int totalPlanned)
                 {
-                    var item = scored[i];
-                    DashboardState.SetSelectionDetail($"下载测速 {i + 1}/{testLimit} {item.Ip}");
+                    var item = speedCandidates[idx];
+                    DashboardState.SetSelectionDetail($"下载测速 {stepNum}/{totalPlanned} {item.Ip}");
                     var sp = await httpPing.SpeedTest(item.Ip);
                     if (sp.missing)
                     {
-                        Console.WriteLine("目标站未部署 /speedtest，自动回退延迟优先");
-                        break;
+                        Console.WriteLine($"测速地址不可用或命中 SPA 回退页（{FormatError(sp.error)}），自动回退延迟优先");
+                        return (true, false);
                     }
 
-                    if (sp.success && sp.mbps > 0)
+                    double? mbpsRounded = sp.success && sp.mbps > 0 ? Math.Round(sp.mbps, 2) : null;
+                    speedCandidates[idx] = item with
                     {
-                        var mbpsRounded = Math.Round(sp.mbps, 2);
-                        scored[i] = (item.Ip, item.Score, item.Delay, item.ColdMs, mbpsRounded);
+                        SpeedTested = true,
+                        SpeedOk = sp.success && sp.mbps > 0,
+                        Mbps = mbpsRounded,
+                        SpeedError = sp.success ? null : sp.error
+                    };
+
+                    if (mbpsRounded.HasValue)
+                    {
                         var targetIpStr = item.Ip.ToString();
                         DashboardState.UpdateRun(run =>
                         {
                             var cand = run.Candidates.FirstOrDefault(c => c.Ip == targetIpStr);
                             if (cand != null)
                             {
-                                cand.Mbps = mbpsRounded;
+                                cand.Mbps = mbpsRounded.Value;
                             }
                         });
-                        Console.WriteLine($"下载测速 {item.Ip}：{mbpsRounded:0.00} Mbps（{sp.bytesRead / 1024.0:0} KB，{sp.duration.TotalSeconds:0.00}s）");
+                        Console.WriteLine($"下载测速 {item.Ip}：{mbpsRounded.Value:0.00} Mbps（{sp.bytesRead / 1024.0:0} KB，{sp.duration.TotalSeconds:0.00}s）");
                     }
                     else
                     {
                         Console.WriteLine($"下载测速 {item.Ip} 失败：{FormatError(sp.error)}");
                     }
+
+                    var passedFloor = mbpsRounded.HasValue && (AppConfig.MinSpeedMbps <= 0 || mbpsRounded.Value >= AppConfig.MinSpeedMbps);
+                    return (false, passedFloor);
                 }
 
-                if (scored.Any(item => item.Mbps is > 0))
+                var maxAttempts = Math.Min(speedCandidates.Count, SpeedTestMaxAttempts);
+                for (int i = 0; i < maxAttempts && passedFloorCount < SpeedTestTargetPassedCount; i++)
                 {
-                    scored.Sort((a, b) =>
+                    var probeOutcome = await ProbeSpeedAtAsync(i, i + 1, Math.Min(speedCandidates.Count, SpeedTestTargetPassedCount));
+                    if (probeOutcome.Missing)
                     {
-                        var cmp = (b.Mbps ?? 0).CompareTo(a.Mbps ?? 0);
-                        return cmp != 0 ? cmp : a.Score.CompareTo(b.Score);
-                    });
+                        abortedMissing = true;
+                        break;
+                    }
+
+                    if (probeOutcome.PassedFloor)
+                    {
+                        passedFloorCount++;
+                    }
+                }
+
+                // 若当前在用 IP 在精测通过列表但排在后面未被测速，补测一次以保证切换比较处于同一口径
+                if (!abortedMissing && IPAddress.TryParse(switchState.CurrentIp, out var currentSpeedIp))
+                {
+                    var currentSpeedIdx = speedCandidates.FindIndex(c => c.Ip.Equals(currentSpeedIp));
+                    if (currentSpeedIdx >= 0 && !speedCandidates[currentSpeedIdx].SpeedTested)
+                    {
+                        var curOutcome = await ProbeSpeedAtAsync(currentSpeedIdx, 1, 1);
+                        if (curOutcome.Missing)
+                        {
+                            abortedMissing = true;
+                        }
+                    }
+                }
+
+                if (!abortedMissing)
+                {
+                    var gateOutcome = ApplySpeedGateAndPenalty(
+                        speedCandidates,
+                        AppConfig.BandwidthPriority,
+                        AppConfig.MinSpeedMbps,
+                        AppConfig.TargetSpeedMbps);
+
+                    if (gateOutcome.UsedFallback)
+                    {
+                        Console.WriteLine(gateOutcome.AllSpeedTestsFailed
+                            ? "下载测速全部失败，回退保持延迟优先排序"
+                            : $"吞吐降级保底：全部已测候选均低于最低门槛 {AppConfig.MinSpeedMbps:0.#} Mbps，保留速度最快候选避免 0 通过");
+                    }
+
+                    foreach (var (rejectedIpStr, rejectReason) in gateOutcome.RejectedReasons)
+                    {
+                        Console.WriteLine($"下载测速淘汰 {rejectedIpStr}：{rejectReason}");
+                        DashboardState.UpdateRun(run =>
+                        {
+                            var cand = run.Candidates.FirstOrDefault(c => c.Ip == rejectedIpStr);
+                            if (cand != null)
+                            {
+                                cand.Passed = false;
+                                cand.Error = rejectReason;
+                            }
+                        });
+
+                        if (IPAddress.TryParse(rejectedIpStr, out var rejectedIp))
+                        {
+                            if (seedSet.Contains(rejectedIp))
+                            {
+                                seedPool.RecordFailure(rejectedIp, isHardFailure: false, reason: rejectReason);
+                            }
+
+                            subnetTable.RecordHttpFailure(rejectedIp);
+                        }
+                    }
+
+                    if (!AppConfig.BandwidthPriority)
+                    {
+                        var rawByIp = speedCandidates.ToDictionary(c => c.Ip, c => c.RawScore);
+                        foreach (var survivor in gateOutcome.Survivors)
+                        {
+                            if (survivor.Mbps is > 0 && rawByIp.TryGetValue(survivor.Ip, out var rawScore) && survivor.Score > rawScore + 0.01)
+                            {
+                                Console.WriteLine($"下载速度轻度罚分 {survivor.Ip}：{survivor.Mbps.Value:0.00} Mbps < {AppConfig.TargetSpeedMbps:0.#} Mbps，评分 {rawScore:0.00} → {survivor.Score:0.00}");
+                            }
+                        }
+                    }
+
+                    scored = gateOutcome.Survivors;
+                    DashboardState.UpdateRun(run => run.HttpPassed = scored.Count);
                 }
             }
 
@@ -1471,7 +1579,8 @@ namespace CloudflareFastCDN
             }
 
             var top = scored[0];
-            Console.WriteLine($"本轮最优：{top.Ip} 评分 {top.Score:0.00}（冷启动 {top.ColdMs:0.00}ms 稳态 {top.Delay.TotalMilliseconds:0.00}ms）");
+            var topSpeedNote = top.Mbps is > 0 ? $"，下载 {top.Mbps.Value:0.00} Mbps" : string.Empty;
+            Console.WriteLine($"本轮最优：{top.Ip} 评分 {top.Score:0.00}（冷启动 {top.ColdMs:0.00}ms 稳态 {top.Delay.TotalMilliseconds:0.00}ms{topSpeedNote}）");
 
             // 7. 更新种子库（前 N 名）
             var seedCount = Math.Min(scored.Count, SeedPoolCapacity);
@@ -1521,7 +1630,8 @@ namespace CloudflareFastCDN
                 }
                 else
                 {
-                    (shouldSwitch, reason) = switchState.Evaluate(top.Ip.ToString(), top.Score, currentRank, scored.Count);
+                    var currentRoundScore = currentRank > 0 ? scored[currentRank - 1].Score : (double?)null;
+                    (shouldSwitch, reason) = switchState.Evaluate(top.Ip.ToString(), top.Score, currentRank, scored.Count, currentRoundScore);
                 }
 
                 Console.WriteLine($"切换判定：{reason}");
@@ -1736,6 +1846,144 @@ namespace CloudflareFastCDN
                 return $"{VariablePrefix}_DOMAINS{(rank == 0 ? string.Empty : (rank + 1).ToString())}";
             }
         }
+
+        /// <summary>计算下载速度轻度罚分：达到参考速度及以上返回原分，低于参考速度按缺口比例最高加罚 35%。</summary>
+        internal static double ComputeSpeedAdjustedScore(double rawScore, double mbps, double targetSpeedMbps)
+        {
+            if (targetSpeedMbps <= 0 || mbps >= targetSpeedMbps)
+            {
+                return rawScore;
+            }
+
+            var deficitRatio = Math.Clamp((targetSpeedMbps - mbps) / targetSpeedMbps, 0d, 1d);
+            return rawScore * (1d + SpeedPenaltyMaxWeight * deficitRatio);
+        }
+
+        /// <summary>执行下载速度淘汰门槛、轻度罚分重排与全军覆没保底回退（纯计算，便于单测）。</summary>
+        internal static SpeedGateOutcome ApplySpeedGateAndPenalty(
+            IReadOnlyList<SpeedCandidate> candidates,
+            bool bandwidthPriority,
+            double minSpeedMbps,
+            double targetSpeedMbps)
+        {
+            var testedPassed = new List<SpeedCandidate>();
+            var testedFailed = new List<SpeedCandidate>();
+            var untested = new List<SpeedCandidate>();
+
+            foreach (var c in candidates)
+            {
+                if (!c.SpeedTested)
+                {
+                    untested.Add(c);
+                    continue;
+                }
+
+                var ok = c.SpeedOk && c.Mbps is > 0 && (minSpeedMbps <= 0 || c.Mbps.Value >= minSpeedMbps);
+                if (ok)
+                {
+                    testedPassed.Add(c);
+                }
+                else
+                {
+                    testedFailed.Add(c);
+                }
+            }
+
+            if (testedPassed.Count > 0)
+            {
+                var rejected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var c in testedFailed)
+                {
+                    rejected[c.Ip.ToString()] = c.SpeedOk && c.Mbps is > 0 && minSpeedMbps > 0
+                        ? $"下载速度过低（{c.Mbps.Value:0.00} Mbps < {minSpeedMbps:0.#} Mbps）"
+                        : $"下载测速失败（{FormatError(c.SpeedError)}）";
+                }
+
+                var rankedPassed = testedPassed
+                    .Select(c => (
+                        c.Ip,
+                        Score: bandwidthPriority ? c.RawScore : ComputeSpeedAdjustedScore(c.RawScore, c.Mbps!.Value, targetSpeedMbps),
+                        c.Delay,
+                        c.ColdMs,
+                        c.Mbps))
+                    .ToList();
+
+                rankedPassed.Sort((a, b) =>
+                {
+                    if (bandwidthPriority)
+                    {
+                        var cmp = (b.Mbps ?? 0).CompareTo(a.Mbps ?? 0);
+                        return cmp != 0 ? cmp : a.Score.CompareTo(b.Score);
+                    }
+
+                    var scoreCmp = a.Score.CompareTo(b.Score);
+                    return scoreCmp != 0 ? scoreCmp : (b.Mbps ?? 0).CompareTo(a.Mbps ?? 0);
+                });
+
+                var tail = untested
+                    .OrderBy(c => c.RawScore)
+                    .Select(c => (c.Ip, c.RawScore, c.Delay, c.ColdMs, c.Mbps));
+
+                return new SpeedGateOutcome(rankedPassed.Concat(tail).ToList(), rejected, UsedFallback: false, AllSpeedTestsFailed: false);
+            }
+
+            if (testedFailed.Count > 0)
+            {
+                var positive = testedFailed.Where(c => c.SpeedOk && c.Mbps is > 0).ToList();
+                if (positive.Count > 0)
+                {
+                    var rejected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var c in testedFailed.Where(c => !c.SpeedOk || !(c.Mbps is > 0)))
+                    {
+                        rejected[c.Ip.ToString()] = $"下载测速失败（{FormatError(c.SpeedError)}）";
+                    }
+
+                    var rankedPositive = positive
+                        .OrderByDescending(c => c.Mbps!.Value)
+                        .ThenBy(c => c.RawScore)
+                        .Select(c => (
+                            c.Ip,
+                            Score: bandwidthPriority ? c.RawScore : ComputeSpeedAdjustedScore(c.RawScore, c.Mbps!.Value, targetSpeedMbps),
+                            c.Delay,
+                            c.ColdMs,
+                            c.Mbps));
+
+                    var tail = untested
+                        .OrderBy(c => c.RawScore)
+                        .Select(c => (c.Ip, c.RawScore, c.Delay, c.ColdMs, c.Mbps));
+
+                    return new SpeedGateOutcome(rankedPositive.Concat(tail).ToList(), rejected, UsedFallback: true, AllSpeedTestsFailed: false);
+                }
+
+                var keepRaw = candidates
+                    .OrderBy(c => c.RawScore)
+                    .Select(c => (c.Ip, c.RawScore, c.Delay, c.ColdMs, (double?)null))
+                    .ToList();
+                return new SpeedGateOutcome(keepRaw, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), UsedFallback: true, AllSpeedTestsFailed: true);
+            }
+
+            var unchanged = candidates
+                .OrderBy(c => c.RawScore)
+                .Select(c => (c.Ip, c.RawScore, c.Delay, c.ColdMs, c.Mbps))
+                .ToList();
+            return new SpeedGateOutcome(unchanged, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), UsedFallback: false, AllSpeedTestsFailed: false);
+        }
+
+        internal sealed record SpeedCandidate(
+            IPAddress Ip,
+            double RawScore,
+            TimeSpan Delay,
+            double ColdMs,
+            bool SpeedTested,
+            bool SpeedOk,
+            double? Mbps,
+            string? SpeedError);
+
+        internal sealed record SpeedGateOutcome(
+            List<(IPAddress Ip, double Score, TimeSpan Delay, double ColdMs, double? Mbps)> Survivors,
+            Dictionary<string, string> RejectedReasons,
+            bool UsedFallback,
+            bool AllSpeedTestsFailed);
 
         private sealed class ResolvedDomainIp
         {

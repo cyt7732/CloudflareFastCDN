@@ -377,12 +377,199 @@ await RunTestAsync("WebJsonContext, DnsPropagationMonitor, SettingsManager, and 
 
     var settings = SettingsManager.GetSettings();
     Assert(settings.Groups.Any(g => g.Items.Any(i => i.Key == "VERBOSE_TCP_LOG")), "Missing VERBOSE_TCP_LOG setting");
+    Assert(settings.Groups.Any(g => g.Items.Any(i => i.Key == "HTTP_SPEEDTEST_URL")), "Missing HTTP_SPEEDTEST_URL setting");
+    Assert(settings.Groups.Any(g => g.Items.Any(i => i.Key == "MIN_SPEED_MBPS")), "Missing MIN_SPEED_MBPS setting");
+    Assert(settings.Groups.Any(g => g.Items.Any(i => i.Key == "TARGET_SPEED_MBPS")), "Missing TARGET_SPEED_MBPS setting");
 
     using var stream = typeof(DashboardState).Assembly.GetManifestResourceStream("CloudflareFastCDN.Web.index.html");
     Assert(stream != null, "Missing embedded index.html");
     using var reader = new StreamReader(stream!);
     var html = reader.ReadToEnd();
     Assert(html.Contains("healthBody") && html.Contains("subnetBody") && html.Contains("dnsPropBody"), "index.html missing new dashboard sections");
+    return Task.CompletedTask;
+});
+
+// 9. Httping.SpeedTest: SPA 200-OK trap defense, minimum payload threshold, no 5-min timeout backoff
+await RunTestAsync("Httping.SpeedTest rejects SPA HTML fallback & tiny payload without timeout backoff", async () =>
+{
+    var oldProbeUrl = AppConfig.HttpProbeUrl;
+    var oldSpeedUrl = AppConfig.HttpSpeedTestUrl;
+    var oldSpeedTimeout = AppConfig.HttpSpeedTestTimeoutMs;
+    var oldIdleTimeout = AppConfig.HttpSpeedTestIdleTimeoutMs;
+
+    AppConfig.HttpSpeedTestTimeoutMs = 300;
+    AppConfig.HttpSpeedTestIdleTimeoutMs = 200;
+
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var cts = new CancellationTokenSource();
+
+    var currentPathMode = "spa_small";
+    var serverTask = Task.Run(async () =>
+    {
+        while (!cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(cts.Token);
+            }
+            catch
+            {
+                break;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                using (client)
+                {
+                    var stream = client.GetStream();
+                    var reqBuf = new byte[4096];
+                    try
+                    {
+                        var n = await stream.ReadAsync(reqBuf, cts.Token);
+                        if (n == 0) return;
+
+                        if (currentPathMode == "timeout")
+                        {
+                            await Task.Delay(700, cts.Token);
+                            return;
+                        }
+
+                        byte[] body;
+                        string contentType;
+                        switch (currentPathMode)
+                        {
+                            case "spa_small":
+                                contentType = "text/html; charset=utf-8";
+                                body = Encoding.UTF8.GetBytes(new string('a', 700));
+                                break;
+                            case "spa_large_html":
+                                contentType = "text/html; charset=utf-8";
+                                body = Encoding.UTF8.GetBytes(new string('b', 80 * 1024));
+                                break;
+                            case "json_too_small":
+                                contentType = "application/json";
+                                body = Encoding.UTF8.GetBytes(new string('c', 16 * 1024));
+                                break;
+                            default:
+                                contentType = "application/json";
+                                body = Encoding.UTF8.GetBytes(new string('d', 128 * 1024));
+                                break;
+                        }
+
+                        var header = Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(header, cts.Token);
+                        await stream.WriteAsync(body, cts.Token);
+                        await stream.FlushAsync(cts.Token);
+                    }
+                    catch
+                    {
+                        // ignore timeout/disconnect
+                    }
+                }
+            });
+        }
+    });
+
+    try
+    {
+        var httpPing = new Httping();
+
+        // a) 700 B text/html SPA fallback
+        currentPathMode = "spa_small";
+        AppConfig.HttpSpeedTestUrl = $"http://127.0.0.1:{port}/data/catalog.std.json";
+        var resA = await httpPing.SpeedTest(IPAddress.Loopback);
+        Assert(!resA.success && resA.missing, $"Case A expected missing=true, got success={resA.success} missing={resA.missing}");
+
+        // b) 80 KB text/html SPA fallback (non-.html path)
+        currentPathMode = "spa_large_html";
+        var resB = await httpPing.SpeedTest(IPAddress.Loopback);
+        Assert(!resB.success && resB.missing, $"Case B expected missing=true for text/html on non-html path");
+
+        // c) 16 KB application/json (< 64 KB)
+        currentPathMode = "json_too_small";
+        var resC = await httpPing.SpeedTest(IPAddress.Loopback);
+        Assert(!resC.success && resC.missing && resC.bytesRead == 16 * 1024, $"Case C expected missing=true for 16KB payload");
+
+        // d) 128 KB application/json valid payload
+        currentPathMode = "json_ok";
+        var resD = await httpPing.SpeedTest(IPAddress.Loopback);
+        Assert(resD.success && !resD.missing && resD.bytesRead == 128 * 1024 && resD.mbps > 0,
+            $"Case D expected valid speedtest, got success={resD.success} bytes={resD.bytesRead} mbps={resD.mbps}");
+
+        // e) Timeout must return quickly without 5-min backoff stall
+        currentPathMode = "timeout";
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var resE = await httpPing.SpeedTest(IPAddress.Loopback);
+        sw.Stop();
+        Assert(!resE.success && !resE.missing && sw.ElapsedMilliseconds < 2000,
+            $"Case E expected fast timeout failure, elapsed={sw.ElapsedMilliseconds}ms");
+    }
+    finally
+    {
+        cts.Cancel();
+        listener.Stop();
+        await serverTask;
+        AppConfig.HttpProbeUrl = oldProbeUrl;
+        AppConfig.HttpSpeedTestUrl = oldSpeedUrl;
+        AppConfig.HttpSpeedTestTimeoutMs = oldSpeedTimeout;
+        AppConfig.HttpSpeedTestIdleTimeoutMs = oldIdleTimeout;
+    }
+});
+
+// 10. Proposal A scoring: comfort penalty, floor gate, anti-0-pass fallback, SwitchState currentRoundScore
+await RunTestAsync("Proposal A ApplySpeedGateAndPenalty and SwitchState same-round evaluation", () =>
+{
+    Assert(Math.Abs(CloudflareFastCDN.Program.ComputeSpeedAdjustedScore(100, 20, 10) - 100) < 0.001, "Expected 1.0x at >= target");
+    Assert(Math.Abs(CloudflareFastCDN.Program.ComputeSpeedAdjustedScore(100, 4, 10) - 121) < 0.001, "Expected +21% penalty at 4/10 Mbps");
+
+    var ipSlow = IPAddress.Parse("10.0.0.1");
+    var ipFast = IPAddress.Parse("10.0.0.2");
+    var ipReject = IPAddress.Parse("10.0.0.3");
+    var ipUntested = IPAddress.Parse("10.0.0.4");
+
+    var list1 = new List<CloudflareFastCDN.Program.SpeedCandidate>
+    {
+        new(ipSlow, 100, TimeSpan.FromMilliseconds(90), 400, SpeedTested: true, SpeedOk: true, Mbps: 4.0, null),
+        new(ipReject, 105, TimeSpan.FromMilliseconds(95), 410, SpeedTested: true, SpeedOk: true, Mbps: 2.5, null),
+        new(ipFast, 110, TimeSpan.FromMilliseconds(100), 420, SpeedTested: true, SpeedOk: true, Mbps: 20.0, null),
+        new(ipUntested, 112, TimeSpan.FromMilliseconds(102), 425, SpeedTested: false, SpeedOk: false, Mbps: null, null)
+    };
+
+    var out1 = CloudflareFastCDN.Program.ApplySpeedGateAndPenalty(list1, bandwidthPriority: false, minSpeedMbps: 4, targetSpeedMbps: 10);
+    Assert(!out1.UsedFallback && out1.Survivors[0].Ip.Equals(ipFast), $"Expected 20Mbps ipFast (110) to beat 4Mbps ipSlow (121), got {out1.Survivors[0].Ip}");
+    Assert(out1.RejectedReasons.ContainsKey(ipReject.ToString()), "Expected 2.5Mbps candidate to be eliminated");
+    Assert(out1.Survivors[^1].Ip.Equals(ipUntested), "Untested candidate must remain after speed-verified survivors");
+
+    // All below floor -> graceful fallback keeps fastest positive candidate
+    var list2 = new List<CloudflareFastCDN.Program.SpeedCandidate>
+    {
+        new(ipSlow, 100, TimeSpan.FromMilliseconds(90), 400, SpeedTested: true, SpeedOk: true, Mbps: 1.5, null),
+        new(ipFast, 110, TimeSpan.FromMilliseconds(100), 420, SpeedTested: true, SpeedOk: true, Mbps: 3.2, null),
+        new(ipReject, 115, TimeSpan.FromMilliseconds(105), 430, SpeedTested: true, SpeedOk: false, Mbps: null, "Timeout")
+    };
+    var out2 = CloudflareFastCDN.Program.ApplySpeedGateAndPenalty(list2, bandwidthPriority: false, minSpeedMbps: 4, targetSpeedMbps: 10);
+    Assert(out2.UsedFallback && !out2.AllSpeedTestsFailed && out2.Survivors[0].Ip.Equals(ipFast), "Fallback should pick fastest (3.2 Mbps)");
+    Assert(out2.RejectedReasons.ContainsKey(ipReject.ToString()) && !out2.RejectedReasons.ContainsKey(ipSlow.ToString()), "Fallback keeps positive candidates");
+
+    // All failed -> fallback preserves latency order cleanly
+    var list3 = new List<CloudflareFastCDN.Program.SpeedCandidate>
+    {
+        new(ipSlow, 100, TimeSpan.FromMilliseconds(90), 400, SpeedTested: true, SpeedOk: false, Mbps: null, "Timeout"),
+        new(ipFast, 110, TimeSpan.FromMilliseconds(100), 420, SpeedTested: true, SpeedOk: false, Mbps: null, "Timeout")
+    };
+    var out3 = CloudflareFastCDN.Program.ApplySpeedGateAndPenalty(list3, bandwidthPriority: false, minSpeedMbps: 4, targetSpeedMbps: 10);
+    Assert(out3.UsedFallback && out3.AllSpeedTestsFailed && out3.RejectedReasons.Count == 0 && out3.Survivors[0].Ip.Equals(ipSlow), "All-failed fallback should preserve latency rank");
+
+    // SwitchState evaluates using currentRoundScore (125) instead of stale CurrentScore (105)
+    SwitchState.StateFilePath = Path.Combine(tempDir, "switch_state_round.json");
+    var st = new SwitchState();
+    st.MarkSwitched(ipSlow.ToString(), 105, 90, 400);
+    var (swSameScale, _) = st.Evaluate(ipFast.ToString(), 100, currentRank: 2, candidateCount: 5, currentRoundScore: 125);
+    Assert(swSameScale, "Expected switch when penalized currentRoundScore (125) makes candidate (100) >15% better");
     return Task.CompletedTask;
 });
 
