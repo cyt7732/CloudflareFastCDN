@@ -15,14 +15,14 @@ namespace CloudflareFastCDN.Utils
 
     /// <summary>
     /// 种子 IP 库：记录历史评分最优的具体 IP，下一轮优选时优先复用。
-    /// 容量 10，超出按评分淘汰最差的；硬故障连续失败 2 次移除，冷启动超限连续 3 次移除且保底留存不少于 3 个。
+    /// 容量 10，超出按评分淘汰最差的；仅 HTTP 硬故障连续失败 2 次移除。
+    /// 冷启动与下载速度不参与淘汰：实测这两项反映边缘侧固定开销与链路吞吐，
+    /// 与具体 IP 的稳定性无关，用作淘汰依据会无差别清空好 IP。
     /// </summary>
     public class SeedPool
     {
         private const int MaxSeeds = 10;
         private const int FailureEvictThreshold = 2;
-        private const int ColdFailureEvictThreshold = 3;
-        private const int MinProtectedSeeds = 3;
 
         private static readonly object FileLock = new();
 
@@ -179,7 +179,8 @@ namespace CloudflareFastCDN.Utils
         /// <summary>
         /// 记录测试失败：
         ///   isHardFailure=true（HTTP 不可用）→ 连续 2 次直接淘汰；
-        ///   isHardFailure=false（HTTP 可用但冷启动超门槛）→ 连续 3 次且种子数 > 3 才淘汰，防止晚间整体拥塞把备选池掏空。
+        ///   isHardFailure=false（软失败，如冷启动超门槛、下载速度不足）→ 仅累加计数，不淘汰。
+        ///   软失败反映边缘固定开销与链路吞吐，不是 IP 质量问题。
         /// </summary>
         public bool RecordFailure(IPAddress ip, bool isHardFailure = true, string? reason = null)
         {
@@ -202,14 +203,9 @@ namespace CloudflareFastCDN.Utils
                 return false;
             }
 
-            if (record.ConsecutiveFailures >= ColdFailureEvictThreshold && _seeds.Count > MinProtectedSeeds)
-            {
-                _seeds.Remove(record);
-                Console.WriteLine($"种子库剔除：{key} 连续{record.ConsecutiveFailures}次{reason ?? "冷启动不稳"}");
-                return true;
-            }
-
-            Console.WriteLine($"种子库留观：{key}（{reason ?? "冷启动超门槛"} {record.ConsecutiveFailures}/{ColdFailureEvictThreshold}，当前库内 {_seeds.Count} 个）");
+            // 软失败（冷启动超门槛、下载速度不足等）只记录，不淘汰：
+            // 这些指标反映边缘侧固定开销与链路吞吐，与 IP 稳定性无关。
+            Console.WriteLine($"种子库留观：{key}（{reason ?? "软失败"} {record.ConsecutiveFailures} 次，当前库内 {_seeds.Count} 个）");
             return false;
         }
 

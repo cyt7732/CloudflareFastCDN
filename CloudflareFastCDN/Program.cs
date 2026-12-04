@@ -43,12 +43,15 @@ namespace CloudflareFastCDN
         private const int SpeedTestMaxAttempts = 8;         // 若前列被最低带宽门槛淘汰，最多顺延测到第 N 名
         internal const double SpeedPenaltyMaxWeight = 0.35; // 低于舒适带宽参考值时的最大轻度罚分比例 (+35%)
 
-        // ── 冷启动稳定性门槛 ──────────────────────────────────────────
-        // 低频访问每次都是新连接，稳态再快也扛不住「隔几次就给你抽风一个 1.5 秒」。
-        // 精测阶段共收集 3 次冷启动样本（复用主探测第 1 次 + 补测 2 次全新连接）：
-        //   冷启动中位 > COLD_MEDIAN_THRESHOLD_MS → 典型值就已经很慢
-        //   冷启动 cv  > 0.5                      → 典型值还行，但忽快忽慢
-        // 命中任一条件直接判不通过，不让它进排名、更不会被分配。
+        // ── 冷启动稳定性观测（只记录，不参与判定）────────────────────────
+        // 实测结论（2026-12-04）：冷启动耗时由 CF 边缘处理链路决定，与优选 IP 无关。
+        //   · 同一 IP 上，第三方 CF 站点握手 155ms，本账号域名 306ms，差 165ms 全在 ServerHello 阶段
+        //   · 换 5 个不同 IP，冷启动差异不变；TCP 握手一律 70ms、零丢包
+        //   · 单次冷启动方差极大：同一 IP 20 次里最小 309ms、最大 2638ms
+        // 因此冷启动超标反映的是账号/边缘侧固定开销，不是 IP 质量。用它做门槛会无差别淘汰所有
+        // 候选（实测出现连续两轮 0/13、种子库 8 个掉到 5 个）。
+        // 现改为：照常探测并在日志与页面上展示，但不再淘汰候选、不再扣种子分。
+        // 排名只依据稳态延迟 × (1+cv) × (1+丢包率)。
         private const int ColdProbeCount = 3;
         private static readonly TimeSpan ColdProbeInterval = TimeSpan.FromSeconds(2);
         private const double ColdCvThreshold = 0.5;
@@ -1321,14 +1324,14 @@ namespace CloudflareFastCDN
 
                 var httpPassed = !probe.SkipNode && probe.Success >= HttpMinSuccessCount && stats.Valid;
                 var passed = httpPassed;
-                var coldFailed = false;
                 string? failReason = httpPassed ? null : FormatError(probe.Error);
+                string? coldNote = null;
                 var coldMedian = stats.ColdMs;
                 var coldCv = 0d;
 
                 if (httpPassed)
                 {
-                    // 冷启动稳定性检测：复用主探测第 1 次全新连接样本，再补测至 3 个样本
+                    // 冷启动稳定性观测：复用主探测第 1 次全新连接样本，再补测至 3 个样本
                     var coldSamples = new List<double>(ColdProbeCount);
                     if (probe.ColdSucceeded && probe.ColdMs > 0)
                     {
@@ -1345,17 +1348,14 @@ namespace CloudflareFastCDN
 
                     (coldMedian, coldCv) = ProbeScore.Analyze(coldSamples);
 
+                    // 只做观测记录，不影响 passed：冷启动反映边缘侧固定开销，不是 IP 质量
                     if (coldSamples.Count < 2)
                     {
-                        passed = false;
-                        coldFailed = true;
-                        failReason = $"冷启动有效样本不足（{coldSamples.Count}/{ColdProbeCount}）";
+                        coldNote = $"冷启动样本不足（{coldSamples.Count}/{ColdProbeCount}），仅供参考";
                     }
                     else if (coldMedian > AppConfig.ColdMedianThresholdMs || coldCv > ColdCvThreshold)
                     {
-                        passed = false;
-                        coldFailed = true;
-                        failReason = $"冷启动不稳（中位 {coldMedian:0}ms，cv {coldCv:0.00}）";
+                        coldNote = $"冷启动偏慢（中位 {coldMedian:0}ms，cv {coldCv:0.00}），仅供参考";
                     }
                 }
 
@@ -1366,16 +1366,8 @@ namespace CloudflareFastCDN
                         $"最终结果 [{index}] {ip} 成功 {probe.Success}/{HttpProbeCount} " +
                         $"冷启动 {stats.ColdMs:0.00}ms 稳态 {stats.WarmMs:0.00}ms → 评分 {stats.Score:0.00}" +
                         $"（稳态cv {stats.CvWarm:0.00}，丢包 {stats.LossRate:P0}；" +
-                        $"冷启动3测 中位 {coldMedian:0}ms cv {coldCv:0.00}）");
-                }
-                else if (coldFailed)
-                {
-                    failedCandidates.Add(ip);
-                    if (seedSet.Contains(ip))
-                    {
-                        seedPool.RecordFailure(ip, isHardFailure: false, reason: failReason);
-                    }
-                    Console.WriteLine($"最终结果 [{index}] {ip} HTTP 通过，但{failReason} → 淘汰");
+                        $"冷启动3测 中位 {coldMedian:0}ms cv {coldCv:0.00}" +
+                        (coldNote != null ? $"；{coldNote}" : string.Empty) + "）");
                 }
                 else
                 {
@@ -1533,11 +1525,7 @@ namespace CloudflareFastCDN
 
                         if (IPAddress.TryParse(rejectedIpStr, out var rejectedIp))
                         {
-                            if (seedSet.Contains(rejectedIp))
-                            {
-                                seedPool.RecordFailure(rejectedIp, isHardFailure: false, reason: rejectReason);
-                            }
-
+                            // 下载速度不达标反映链路吞吐能力，与 IP 稳定性无关，不扣种子分
                             subnetTable.RecordHttpFailure(rejectedIp);
                         }
                     }
